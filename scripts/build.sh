@@ -4,7 +4,7 @@
 #   ./scripts/build.sh            # linux/amd64 and linux/arm64
 #   ./scripts/build.sh amd64      # one architecture
 #
-# Needs Go 1.26+, Node (for npm), curl, sha256sum and zip.
+# Needs Go 1.26+, Node (for npm), curl, sha256sum, zip and unzip.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

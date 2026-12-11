@@ -14,6 +14,8 @@
   const VERSION = new URL(document.currentScript.src).search;
   const PAUSE_SETTLE_MS = 350;
   const MAX_CAST = 60;
+  const CONTROLS_PX = 110; // height of the player's seek bar and buttons along the bottom
+  const TAG_PX = 40; // room a name takes beside its face
   const log = (...args) => console.debug("[cast-lens]", ...args);
 
   // --- talking to the Silo API ---------------------------------------------
@@ -77,9 +79,19 @@
   let worker = null;
   function getWorker() {
     if (!worker) {
-      worker = new Worker(BASE + "worker.mjs" + VERSION, { type: "module" });
-      worker.onmessage = (event) => onWorkerMessage(event.data);
-      worker.onerror = (event) => log("worker failed", event.message);
+      const created = new Worker(BASE + "worker.mjs" + VERSION, { type: "module" });
+      created.onmessage = (event) => onWorkerMessage(event.data);
+      created.onerror = (event) => {
+        // Its script failed to load, or it died. Drop it so the next pause
+        // starts a fresh one, which has to be told the cast again.
+        log("worker failed", event.message);
+        created.terminate();
+        if (worker !== created) return;
+        worker = null;
+        state.galleryNeeded = true;
+        if (state.job) cancel();
+      };
+      worker = created;
     }
     return worker;
   }
@@ -88,7 +100,10 @@
 
   const state = {
     itemId: null,
+    seriesId: null, // the series, when the item is an episode
     cast: new Map(), // person_id -> credit
+    castReady: Promise.resolve(), // settles when loading the cast is over
+    galleryNeeded: false, // the worker must be sent the cast before a frame
     job: 0, // the frame request whose answer is wanted; 0 = none
     video: null,
     result: null,
@@ -97,40 +112,56 @@
   };
   let jobCounter = 0;
   let settleTimer = 0;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   function currentWatchId() {
     const match = location.pathname.match(/^\/watch\/([^/]+)/);
     return match ? decodeURIComponent(match[1]) : null;
   }
 
+  function sendGallery() {
+    state.galleryNeeded = false;
+    getWorker().postMessage({
+      type: "gallery",
+      key: state.itemId,
+      people: [...state.cast.values()].map((credit) => ({ id: credit.person_id, photoUrl: credit.photo_url })),
+    });
+  }
+
+  // Fetches the title's cast and hands it to the worker. It returns when that
+  // is done or has failed three times, never throwing, so a pause that was
+  // waiting for the cast can go ahead either way.
   async function loadCast(itemId) {
-    try {
-      const item = await api(`/api/v2/catalog/items/${encodeURIComponent(itemId)}`);
-      let credits = item.cast || [];
-      if (item.series_id && item.series_id !== itemId) {
-        // An episode lists its guests; the regulars are on the series.
-        try {
-          const series = await api(`/api/v2/catalog/items/${encodeURIComponent(item.series_id)}`);
-          credits = credits.concat(series.cast || []);
-        } catch (error) {
-          log("series cast unavailable", error);
-        }
-      }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt) await sleep(2000 * attempt);
       if (state.itemId !== itemId) return;
-      const cast = new Map();
-      for (const credit of credits) {
-        if (credit.person_id && credit.photo_url && !cast.has(credit.person_id)) cast.set(credit.person_id, credit);
-        if (cast.size >= MAX_CAST) break;
+      try {
+        const item = await api(`/api/v2/catalog/items/${encodeURIComponent(itemId)}`);
+        let credits = item.cast || [];
+        const seriesId = item.series_id && item.series_id !== itemId ? item.series_id : null;
+        if (seriesId) {
+          // An episode lists its guests; the regulars are on the series.
+          try {
+            const series = await api(`/api/v2/catalog/items/${encodeURIComponent(seriesId)}`);
+            credits = credits.concat(series.cast || []);
+          } catch (error) {
+            log("series cast unavailable", error);
+          }
+        }
+        if (state.itemId !== itemId) return;
+        const cast = new Map();
+        for (const credit of credits) {
+          if (credit.person_id && credit.photo_url && !cast.has(credit.person_id)) cast.set(credit.person_id, credit);
+          if (cast.size >= MAX_CAST) break;
+        }
+        state.cast = cast;
+        state.seriesId = seriesId;
+        sendGallery();
+        log(`cast loaded: ${cast.size} people with photos`);
+        return;
+      } catch (error) {
+        log("cast unavailable", error);
       }
-      state.cast = cast;
-      getWorker().postMessage({
-        type: "gallery",
-        key: itemId,
-        people: [...cast.values()].map((credit) => ({ id: credit.person_id, photoUrl: credit.photo_url })),
-      });
-      log(`cast loaded: ${cast.size} people with photos`);
-    } catch (error) {
-      log("cast unavailable", error);
     }
   }
 
@@ -138,11 +169,13 @@
     const itemId = currentWatchId();
     if (itemId === state.itemId) return;
     state.itemId = itemId;
+    state.seriesId = null;
     state.cast = new Map();
+    state.galleryNeeded = false;
     cancel();
     if (itemId) {
       getWorker().postMessage({ type: "warm" });
-      loadCast(itemId);
+      state.castReady = loadCast(itemId);
     }
   }, 500);
 
@@ -164,18 +197,28 @@
     settleTimer = setTimeout(() => analyze(video), PAUSE_SETTLE_MS);
   }
 
+  // What to copy the picture from. Silo normally plays through the <video>.
+  // For formats the browser cannot play it decodes in software and paints on
+  // canvases in a box placed just before the video, which then has no picture
+  // of its own (though it still reports a size). That box is hidden unless
+  // the software decoder is in use.
+  function softwarePicture(video) {
+    const box = video.previousElementSibling;
+    if (!box || box.getAttribute("aria-hidden") !== "true" || getComputedStyle(box).display === "none") return null;
+    // Of its canvases, the one being shown holds the picture.
+    return [...box.querySelectorAll("canvas")].find((canvas) => canvas.width > 0 && canvas.style.display !== "none") || box;
+  }
+
   function pictureSource(video) {
-    if (video.videoWidth > 0) return video;
-    // The player's software decoder paints on a canvas placed just before
-    // the (then empty) video element.
-    const canvas = video.previousElementSibling && video.previousElementSibling.querySelector("canvas");
-    return canvas && canvas.width > 0 ? canvas : null;
+    const software = softwarePicture(video);
+    if (software) return software instanceof HTMLCanvasElement ? software : null;
+    return video.videoWidth > 0 && video.readyState >= 2 ? video : null;
   }
 
   async function analyze(video) {
     if (!state.itemId || !video.isConnected || !video.paused || video.seeking || video.ended) return;
     const source = pictureSource(video);
-    if (!source || (source === video && video.readyState < 2)) return;
+    if (!source) return;
     const job = ++jobCounter;
     state.job = job;
     state.video = video;
@@ -185,7 +228,10 @@
     render();
     try {
       const bitmap = await createImageBitmap(source);
+      // A pause in a title's first moments can get here before its cast has.
+      await state.castReady;
       if (state.job !== job) return bitmap.close();
+      if (state.galleryNeeded) sendGallery();
       getWorker().postMessage({ type: "frame", key: state.itemId, job, bitmap }, [bitmap]);
     } catch (error) {
       // A picture served from another origin without CORS cannot be read.
@@ -199,9 +245,12 @@
       if (message.job !== state.job) return;
       log(`frame analysed in ${message.ms} ms: ${message.faces.length} faces`);
       state.result = message;
-      render();
+      render("result");
     } else if (message.type === "gallery") {
-      log(`portraits ready: ${message.known} of ${message.total}`);
+      log(`portraits ready: ${message.known} of ${message.total}, ${message.failed} failed`);
+      // Some photos could not be fetched or the models did not load: have
+      // the cast sent again before the next frame. What worked is cached.
+      if (message.failed && message.key === state.itemId) state.galleryNeeded = true;
     } else if (message.type === "error") {
       log("worker error", message.message);
       if (message.job && message.job === state.job) cancel();
@@ -217,11 +266,11 @@
   document.addEventListener(
     "keydown",
     (event) => {
-      if (event.key === "Escape" && state.selected) {
-        state.selected = null;
+      // Escape closes the detail panel, if one is open, instead of reaching the player.
+      if (event.key === "Escape" && state.selected && host) {
         event.stopPropagation();
         event.preventDefault();
-        render();
+        select(null);
       }
     },
     true,
@@ -229,46 +278,47 @@
 
   // --- person details -------------------------------------------------------
 
-  const people = new Map(); // person_id -> {person, titles} | Promise
+  // person_id -> Promise while loading, {person, titles, pending} once
+  // loaded, {failed: true} when loading failed
+  const people = new Map();
   const personPath = (personId) => `/api/v2/catalog/people/${encodeURIComponent(personId)}`;
 
   // The first time anyone looks at a person, Silo answers with the little it
-  // has and fetches the biography in the background. Ask again shortly.
-  async function awaitBiography(personId, value, attempt = 0) {
-    if (value.person.bio || attempt >= 3) return;
-    await new Promise((resolve) => setTimeout(resolve, 2000));
-    if (people.get(personId) !== value) return;
-    try {
-      value.person = await api(personPath(personId));
-    } catch {
-      return;
+  // has and fetches the biography in the background. Ask again a few times.
+  async function awaitBiography(personId, value) {
+    for (let attempt = 0; attempt < 3 && !value.person.bio; attempt++) {
+      await sleep(2000);
+      if (people.get(personId) !== value) return;
+      try {
+        value.person = await api(personPath(personId));
+      } catch {
+        break;
+      }
     }
+    value.pending = false;
     if (state.selected === personId) render();
-    return awaitBiography(personId, value, attempt + 1);
   }
 
   function loadPerson(personId) {
-    if (!people.has(personId)) {
-      const promise = Promise.all([
-        api(personPath(personId)),
-        api(`/api/v2/catalog?source=person&person_id=${encodeURIComponent(personId)}&limit=18&poster_width=240&skip_total=true`).catch(() => ({ items: [] })),
-      ]).then(([person, titles]) => {
+    const known = people.get(personId);
+    if (known && !known.failed) return;
+    const promise = Promise.all([
+      api(personPath(personId)),
+      api(`/api/v2/catalog?source=person&person_id=${encodeURIComponent(personId)}&limit=18&poster_width=240&skip_total=true`).catch(() => ({ items: [] })),
+    ]).then(
+      ([person, titles]) => {
         const value = { person, titles: titles.items || [], pending: !person.bio };
         people.set(personId, value);
-        if (state.selected === personId) render();
-        awaitBiography(personId, value).finally(() => {
-          value.pending = false;
-          if (state.selected === personId) render();
-        });
-        return value;
-      });
-      promise.catch((error) => {
+        if (value.pending) awaitBiography(personId, value);
+      },
+      (error) => {
         log("person unavailable", error);
-        people.delete(personId);
-      });
-      people.set(personId, promise);
-    }
-    return people.get(personId);
+        people.set(personId, { failed: true });
+      },
+    ).then(() => {
+      if (state.selected === personId) render();
+    });
+    people.set(personId, promise);
   }
 
   // --- drawing --------------------------------------------------------------
@@ -283,6 +333,11 @@
       border: 1.5px solid rgba(255,255,255,.85); box-shadow: 0 0 0 1px rgba(0,0,0,.35), inset 0 0 0 1px rgba(0,0,0,.2);
       transition: border-color .15s, box-shadow .15s; animation: pop .22s ease-out both; }
     .face.hot, .face:hover { border-color: #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.4), 0 0 0 4px rgba(255,255,255,.22); }
+    /* A face down among the player's controls leaves their clicks alone. */
+    .face.under { pointer-events: none; }
+    .face.above .tag { top: auto; bottom: calc(100% + 8px); }
+    /* A redraw of what is already showing does not replay the entrance. */
+    .still .face, .still-faces .face, .still .panel { animation: none; }
     .tag { position: absolute; left: 50%; top: calc(100% + 8px); transform: translateX(-50%); white-space: nowrap;
       padding: 4px 10px; border-radius: 999px; background: rgba(12,12,14,.78); backdrop-filter: blur(12px);
       border: 1px solid rgba(255,255,255,.14); font-size: 12.5px; font-weight: 600; letter-spacing: .01em; }
@@ -329,6 +384,7 @@
       background: rgba(255,255,255,.14); font-weight: 600; font-size: 13px; }
     .open:hover { background: rgba(255,255,255,.24); }
     .muted { color: rgba(255,255,255,.55); font-size: 13px; padding: 4px 0 8px; }
+    .retry { margin-top: 0; }
     .busy { position: absolute; right: 24px; top: 24px; display: flex; align-items: center; gap: 8px; padding: 7px 12px;
       border-radius: 999px; background: rgba(14,14,16,.7); backdrop-filter: blur(14px); border: 1px solid rgba(255,255,255,.12);
       font-size: 12.5px; color: rgba(255,255,255,.8); animation: fade .2s .6s both; }
@@ -408,11 +464,18 @@
   // of object-fit: contain and the cropping of object-fit: cover.
   function pictureRect() {
     const video = state.video;
-    const source = pictureSource(video) || video;
-    const box = video.getBoundingClientRect();
     const outer = host.getBoundingClientRect();
-    const w = source === video ? video.videoWidth : source.width;
-    const h = source === video ? video.videoHeight : source.height;
+    const software = softwarePicture(video);
+    if (software) {
+      // The software decoder's canvas is stretched over the whole player
+      // with any bars painted into it, so the captured frame maps onto it.
+      const box = software.getBoundingClientRect();
+      if (!box.width || !box.height) return null;
+      return { left: box.left - outer.left, top: box.top - outer.top, width: box.width, height: box.height };
+    }
+    const box = video.getBoundingClientRect();
+    const w = video.videoWidth;
+    const h = video.videoHeight;
     if (!w || !h || !box.width || !box.height) return null;
     const cover = getComputedStyle(video).objectFit === "cover";
     const scale = cover ? Math.max(box.width / w, box.height / h) : Math.min(box.width / w, box.height / h);
@@ -438,8 +501,16 @@
       width: `${rect.width}px`,
       height: `${rect.height}px`,
     });
-    // Keep the name of a face near the edge of the picture inside the player.
     const bounds = host.getBoundingClientRect();
+    // The overlay sits over the player's seek bar and buttons. A face that
+    // low is still named, above itself, but is not there to be clicked.
+    const floor = bounds.bottom - CONTROLS_PX;
+    for (const marker of stage.querySelectorAll(".face")) {
+      const box = marker.getBoundingClientRect();
+      marker.classList.toggle("under", (box.top + box.bottom) / 2 > floor);
+      marker.classList.toggle("above", box.bottom + TAG_PX > floor && box.top - TAG_PX > bounds.top);
+    }
+    // Keep the name of a face near the edge of the picture inside the player.
     for (const tag of stage.querySelectorAll(".tag")) {
       tag.style.transform = "";
       const box = tag.getBoundingClientRect();
@@ -455,10 +526,13 @@
     }
   }
 
+  let bioOpen = false; // "Read more" was pressed for the person shown
+
   function select(personId) {
     state.selected = personId;
+    bioOpen = false;
     if (personId) loadPerson(personId);
-    render();
+    render("panel");
   }
 
   function years(from, to) {
@@ -523,6 +597,7 @@
       iconButton("close", "Close", () => {
         // With no list behind it, closing returns to the names on the faces.
         if (drawnCompact) return select(null);
+        state.selected = null;
         state.dismissed = true;
         render();
       }),
@@ -530,7 +605,8 @@
 
     const body = el("div", "detail");
     const loaded = people.get(credit.person_id);
-    const data = loaded && !(loaded instanceof Promise) ? loaded : null;
+    const failed = Boolean(loaded && loaded.failed);
+    const data = loaded && !(loaded instanceof Promise) && !failed ? loaded : null;
     const person = data ? data.person : null;
 
     const hero = el("div", "hero");
@@ -556,18 +632,28 @@
     hero.append(photo, who);
     body.append(hero);
 
-    if (!data) {
+    if (failed) {
+      body.append(el("div", "muted", "Their details could not be loaded."));
+      const retry = el("button", "open retry", "Try again");
+      retry.type = "button";
+      retry.addEventListener("click", () => {
+        loadPerson(credit.person_id);
+        render();
+      });
+      body.append(retry);
+    } else if (!data) {
       body.append(el("div", "muted", "Loading…"));
     } else {
       if (person.bio) {
-        const bio = el("p", "bio clamp", person.bio);
+        const bio = el("p", bioOpen ? "bio" : "bio clamp", person.bio);
         body.append(bio);
         if (person.bio.length > 420) {
-          const more = el("button", "more", "Read more");
+          const more = el("button", "more", bioOpen ? "Show less" : "Read more");
           more.type = "button";
           more.addEventListener("click", () => {
-            const clamped = bio.classList.toggle("clamp");
-            more.textContent = clamped ? "Read more" : "Show less";
+            bioOpen = !bioOpen;
+            bio.classList.toggle("clamp", !bioOpen);
+            more.textContent = bioOpen ? "Show less" : "Read more";
           });
           body.append(more);
         }
@@ -575,7 +661,9 @@
         body.append(el("div", "muted", data.pending ? "Loading biography…" : "No biography available."));
       }
 
-      const others = data.titles.filter((title) => title.content_id !== state.itemId).slice(0, 8);
+      // Not the title being watched, nor the series it is an episode of.
+      const watching = [state.itemId, state.seriesId];
+      const others = data.titles.filter((title) => !watching.includes(title.content_id)).slice(0, 8);
       if (others.length) {
         body.append(el("h3", null, "Also in your library"));
         const grid = el("div", "titles");
@@ -623,7 +711,9 @@
     return left < right ? "left" : "right";
   }
 
-  function render() {
+  // reason: "result" when the faces are new, "panel" when the panel is; a
+  // redraw for any other reason changes what is shown without re-animating.
+  function render(reason) {
     const video = state.video;
     const active = state.job !== 0 && video && video.isConnected && !state.dismissed;
     if (!active) {
@@ -631,7 +721,10 @@
       return;
     }
     mount(video);
+    const previous = root.querySelector(".detail");
+    const scrolled = previous && !reason ? previous.scrollTop : 0;
     root.replaceChildren();
+    root.className = reason === "result" ? "" : reason === "panel" ? "still-faces" : "still";
 
     if (!state.result) {
       const busy = el("div", "busy");
@@ -677,6 +770,7 @@
       const dock = el("div", `dock wide ${dockSide([selected], width)}`);
       dock.append(detailView(selected.credit, found.length > 1 && !drawnCompact));
       root.append(dock);
+      if (scrolled) dock.querySelector(".detail").scrollTop = scrolled;
     } else if (!drawnCompact) {
       const dock = el("div", `dock ${dockSide(found, width)}`);
       dock.append(listView(found));

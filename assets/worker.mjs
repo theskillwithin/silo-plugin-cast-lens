@@ -4,7 +4,7 @@
 //   {type: "gallery", key, people: [{id, photoUrl}]}   learn the cast of a title
 //   {type: "frame", key, job, bitmap}                  identify faces in a frame
 // Messages out:
-//   {type: "gallery", key, known, total}
+//   {type: "gallery", key, known, failed, total}
 //   {type: "result", job, width, height, faces: [{box, id, similarity}], ms}
 //   {type: "error", job?, message}
 
@@ -129,49 +129,59 @@ function portraitKey(person, modelTag) {
   return `${modelTag}|${person.id}|${path}`;
 }
 
+// Returns the person's identity vector, null when their photo shows no usable
+// face, or undefined when it could not be worked out this time (a failed
+// download, an expired link, the models not loading) and is worth retrying.
 async function portraitEmbedding(person) {
-  const { face } = await modules();
-  const key = portraitKey(person, face.MODEL_TAG);
-  const cached = await cacheGet(key);
-  if (cached !== undefined) return cached.embedding;
-  let embedding = null;
   try {
+    const { face } = await modules();
+    const key = portraitKey(person, face.MODEL_TAG);
+    const cached = await cacheGet(key);
+    if (cached !== undefined) return cached.embedding;
     const response = await fetch(person.photoUrl, { credentials: "same-origin" });
-    if (!response.ok) return null; // not cached: the link may simply have expired
+    if (!response.ok) return undefined;
     const bitmap = await createImageBitmap(await response.blob());
     const image = toImageData(bitmap, 640);
     bitmap.close();
     const e = await engine();
-    embedding = await serial(() => e.embedPortrait(image));
+    const embedding = await serial(() => e.embedPortrait(image));
+    await cachePut(key, { embedding });
+    return embedding;
   } catch {
-    return null;
+    return undefined;
   }
-  await cachePut(key, { embedding });
-  return embedding;
 }
 
 function buildGallery(key, people) {
   const promise = (async () => {
     const known = [];
+    let failed = 0;
     for (const person of people) {
       const embedding = await portraitEmbedding(person);
-      if (embedding) known.push({ id: person.id, embedding });
+      if (embedding === undefined) failed++;
+      else if (embedding) known.push({ id: person.id, embedding });
     }
-    postMessage({ type: "gallery", key, known: known.length, total: people.length });
+    // The page sends the cast again before a later frame when some failed.
+    postMessage({ type: "gallery", key, known: known.length, failed, total: people.length });
     return known;
   })();
+  galleries.delete(key);
   galleries.set(key, promise);
   // Keep only the most recent few titles in memory.
   while (galleries.size > 4) galleries.delete(galleries.keys().next().value);
-  return promise;
 }
+
+// The newest frame asked for. Stepping through a paused video sends several;
+// only the last one is still wanted by the time the models are free.
+let latestJob = 0;
 
 async function identify({ key, job, bitmap }) {
   const started = performance.now();
   const image = toImageData(bitmap, 1920);
   bitmap.close();
   const e = await engine();
-  const faces = await serial(() => e.analyzeFrame(image));
+  const faces = await serial(() => (job === latestJob ? e.analyzeFrame(image) : null));
+  if (!faces) return;
   const gallery = (await galleries.get(key)) ?? [];
   const matches = (await modules()).face.matchFaces(faces, gallery);
   postMessage({
@@ -191,10 +201,9 @@ async function identify({ key, job, bitmap }) {
 self.onmessage = (event) => {
   const message = event.data;
   if (message.type === "gallery") {
-    buildGallery(message.key, message.people).catch((error) => {
-      postMessage({ type: "error", message: String(error?.message ?? error) });
-    });
+    buildGallery(message.key, message.people);
   } else if (message.type === "frame") {
+    latestJob = message.job;
     identify(message).catch((error) => {
       postMessage({ type: "error", job: message.job, message: String(error?.message ?? error) });
     });

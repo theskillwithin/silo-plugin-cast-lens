@@ -70,16 +70,18 @@ place of the plain Silo address. Then play something and pause.
   are often left unnamed. The matching is deliberately cautious: it would
   rather say nothing than name the wrong person. `DEFAULTS` at the top of
   `assets/face.mjs` holds the thresholds.
-- If your streams are served from a different address than the web app (a
-  separate transcode node) without CORS headers, the browser will not let a
-  script read the picture, and nothing is shown.
+- If your streams or cast photos are served from a different address than
+  the web app (a separate transcode node, an image CDN) without CORS headers,
+  the browser will not let a script read them, and nothing is shown.
+- A face low in the picture, where the player's seek bar and buttons are, is
+  named but cannot be clicked; use the list beside the picture instead.
 - A sign-in provider that refuses to be shown inside a frame (some OIDC
   providers) cannot be used from the launcher page. Sign in at the plain Silo
   address first; the session carries over.
 
 ## Build
 
-Needs Go 1.26+, Node with npm, `curl`, `sha256sum` and `zip`.
+Needs Go 1.26+, Node with npm, `curl`, `sha256sum`, `zip` and `unzip`.
 
 ```sh
 ./scripts/build.sh          # dist/cast-lens-<version>-linux-{amd64,arm64}.zip

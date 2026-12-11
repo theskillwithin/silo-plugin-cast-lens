@@ -30,15 +30,28 @@
 
   // The app's current page is mirrored into this page's #fragment, so a
   // reload or a bookmark returns to the same place.
+  // The fragment can come from a link someone else wrote, so it is resolved
+  // the way the browser would and used only if it stays on this server.
   function startPath() {
-    let path = "/";
     try {
-      path = decodeURIComponent(location.hash.slice(1)) || "/";
+      const path = decodeURIComponent(location.hash.slice(1));
+      if (!path.startsWith("/")) return "/";
+      const url = new URL(path, location.origin);
+      if (url.origin === location.origin && isAppPath(url.pathname)) return url.pathname + url.search + url.hash;
     } catch {
       // malformed fragment: start at the home page
     }
-    const ok = path.startsWith("/") && !path.startsWith("//") && !path.startsWith("/\\") && !path.startsWith("/api/");
-    return ok ? path : "/";
+    return "/";
+  }
+
+  // Pages of the web app, as opposed to the API under it (which includes
+  // this page and anything other plugins serve).
+  function isAppPath(pathname) {
+    try {
+      return !/^\/+api(\/|$)/i.test(decodeURIComponent(pathname));
+    } catch {
+      return false;
+    }
   }
 
   function inside() {
@@ -52,7 +65,7 @@
 
   frame.addEventListener("load", () => {
     const doc = inside();
-    if (!doc || frame.contentWindow.location.pathname.startsWith("/api/")) return;
+    if (!doc || !isAppPath(frame.contentWindow.location.pathname)) return;
     const script = doc.createElement("script");
     script.src = base + "assets/castlens.js?v=__VERSION__";
     doc.head.append(script);
@@ -63,7 +76,7 @@
     const doc = inside();
     if (!doc) return;
     const where = frame.contentWindow.location;
-    if (where.pathname.startsWith("/api/")) return;
+    if (!isAppPath(where.pathname)) return;
     const fragment = "#" + encodeURI(where.pathname + where.search + where.hash);
     if (fragment !== location.hash) history.replaceState(null, "", fragment);
     if (doc.title && doc.title !== document.title) document.title = doc.title;
