@@ -1,0 +1,13 @@
+{
+  "name": "silo-plugin-cast-lens",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "./scripts/build.sh",
+    "test": "node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "onnxruntime-node": "1.31.1",
+    "onnxruntime-web": "1.31.1"
+  }
+}

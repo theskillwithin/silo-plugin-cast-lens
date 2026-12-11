@@ -1,0 +1,686 @@
+// Cast Lens overlay. Runs inside the Silo web app's own page.
+//
+// When the player is paused it grabs the picture, has the worker find and
+// identify the faces against the title's cast, then outlines each recognised
+// face and lists the actors beside the picture. Selecting one opens a panel
+// with their biography and their other titles in the library.
+(() => {
+  "use strict";
+  if (window.__castLens) return;
+  window.__castLens = true;
+
+  const BASE = new URL(".", document.currentScript.src).href;
+  // "?v=<plugin version>", passed on so the worker's files match this script.
+  const VERSION = new URL(document.currentScript.src).search;
+  const PAUSE_SETTLE_MS = 350;
+  const MAX_CAST = 60;
+  const log = (...args) => console.debug("[cast-lens]", ...args);
+
+  // --- talking to the Silo API ---------------------------------------------
+  // The app keeps its access token in memory, so the overlay learns the
+  // request headers by watching the app's own API calls go by.
+
+  const auth = {};
+  let authSeen;
+  const authReady = new Promise((resolve) => (authSeen = resolve));
+  const WANTED = ["authorization", "x-profile-id", "x-profile-token", "accept-language", "x-silo-device-id"];
+
+  function readHeaders(headers) {
+    const found = {};
+    if (!headers) return found;
+    const entries =
+      headers instanceof Headers ? headers.entries() : Array.isArray(headers) ? headers : Object.entries(headers);
+    for (const [name, value] of entries) {
+      const lower = String(name).toLowerCase();
+      if (WANTED.includes(lower)) found[lower] = String(value);
+    }
+    return found;
+  }
+
+  const nativeFetch = window.fetch;
+  window.fetch = function (input, init) {
+    try {
+      const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+      if (url.origin === location.origin && url.pathname.startsWith("/api/v2/")) {
+        const found = {
+          ...(input instanceof Request ? readHeaders(input.headers) : {}),
+          ...readHeaders(init && init.headers),
+        };
+        if (found.authorization) {
+          for (const name of WANTED) delete auth[name];
+          Object.assign(auth, found);
+          authSeen();
+        }
+      }
+    } catch {
+      // Never let the observer break the app's request.
+    }
+    return nativeFetch.apply(this, arguments);
+  };
+
+  async function api(path) {
+    await authReady;
+    for (let attempt = 0; ; attempt++) {
+      const sent = auth.authorization;
+      const response = await nativeFetch(path, { headers: { ...auth, accept: "application/json" } });
+      if (response.ok) return response.json();
+      if (response.status !== 401 || attempt > 0) throw new Error(`${path}: HTTP ${response.status}`);
+      // The token expired; the app refreshes it on its next call.
+      for (let waited = 0; waited < 8000 && auth.authorization === sent; waited += 250) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+    }
+  }
+
+  // --- worker ---------------------------------------------------------------
+
+  let worker = null;
+  function getWorker() {
+    if (!worker) {
+      worker = new Worker(BASE + "worker.mjs" + VERSION, { type: "module" });
+      worker.onmessage = (event) => onWorkerMessage(event.data);
+      worker.onerror = (event) => log("worker failed", event.message);
+    }
+    return worker;
+  }
+
+  // --- what is playing ------------------------------------------------------
+
+  const state = {
+    itemId: null,
+    cast: new Map(), // person_id -> credit
+    job: 0, // the frame request whose answer is wanted; 0 = none
+    video: null,
+    result: null,
+    selected: null, // person_id shown in the detail view
+    dismissed: false,
+  };
+  let jobCounter = 0;
+  let settleTimer = 0;
+
+  function currentWatchId() {
+    const match = location.pathname.match(/^\/watch\/([^/]+)/);
+    return match ? decodeURIComponent(match[1]) : null;
+  }
+
+  async function loadCast(itemId) {
+    try {
+      const item = await api(`/api/v2/catalog/items/${encodeURIComponent(itemId)}`);
+      let credits = item.cast || [];
+      if (item.series_id && item.series_id !== itemId) {
+        // An episode lists its guests; the regulars are on the series.
+        try {
+          const series = await api(`/api/v2/catalog/items/${encodeURIComponent(item.series_id)}`);
+          credits = credits.concat(series.cast || []);
+        } catch (error) {
+          log("series cast unavailable", error);
+        }
+      }
+      if (state.itemId !== itemId) return;
+      const cast = new Map();
+      for (const credit of credits) {
+        if (credit.person_id && credit.photo_url && !cast.has(credit.person_id)) cast.set(credit.person_id, credit);
+        if (cast.size >= MAX_CAST) break;
+      }
+      state.cast = cast;
+      getWorker().postMessage({
+        type: "gallery",
+        key: itemId,
+        people: [...cast.values()].map((credit) => ({ id: credit.person_id, photoUrl: credit.photo_url })),
+      });
+      log(`cast loaded: ${cast.size} people with photos`);
+    } catch (error) {
+      log("cast unavailable", error);
+    }
+  }
+
+  setInterval(() => {
+    const itemId = currentWatchId();
+    if (itemId === state.itemId) return;
+    state.itemId = itemId;
+    state.cast = new Map();
+    cancel();
+    if (itemId) {
+      getWorker().postMessage({ type: "warm" });
+      loadCast(itemId);
+    }
+  }, 500);
+
+  // --- pause handling -------------------------------------------------------
+  // Media events do not bubble, but a capturing listener on the document
+  // still sees them, whichever <video> the player mounts.
+
+  function cancel() {
+    clearTimeout(settleTimer);
+    state.job = 0;
+    state.result = null;
+    state.selected = null;
+    state.dismissed = false;
+    render();
+  }
+
+  function schedule(video) {
+    clearTimeout(settleTimer);
+    settleTimer = setTimeout(() => analyze(video), PAUSE_SETTLE_MS);
+  }
+
+  function pictureSource(video) {
+    if (video.videoWidth > 0) return video;
+    // The player's software decoder paints on a canvas placed just before
+    // the (then empty) video element.
+    const canvas = video.previousElementSibling && video.previousElementSibling.querySelector("canvas");
+    return canvas && canvas.width > 0 ? canvas : null;
+  }
+
+  async function analyze(video) {
+    if (!state.itemId || !video.isConnected || !video.paused || video.seeking || video.ended) return;
+    const source = pictureSource(video);
+    if (!source || (source === video && video.readyState < 2)) return;
+    const job = ++jobCounter;
+    state.job = job;
+    state.video = video;
+    state.result = null;
+    state.selected = null;
+    state.dismissed = false;
+    render();
+    try {
+      const bitmap = await createImageBitmap(source);
+      if (state.job !== job) return bitmap.close();
+      getWorker().postMessage({ type: "frame", key: state.itemId, job, bitmap }, [bitmap]);
+    } catch (error) {
+      // A picture served from another origin without CORS cannot be read.
+      log("frame capture failed", error);
+      if (state.job === job) cancel();
+    }
+  }
+
+  function onWorkerMessage(message) {
+    if (message.type === "result") {
+      if (message.job !== state.job) return;
+      log(`frame analysed in ${message.ms} ms: ${message.faces.length} faces`);
+      state.result = message;
+      render();
+    } else if (message.type === "gallery") {
+      log(`portraits ready: ${message.known} of ${message.total}`);
+    } else if (message.type === "error") {
+      log("worker error", message.message);
+      if (message.job && message.job === state.job) cancel();
+    }
+  }
+
+  const isPlayerVideo = (target) => target instanceof HTMLVideoElement && currentWatchId() !== null;
+  document.addEventListener("pause", (event) => isPlayerVideo(event.target) && schedule(event.target), true);
+  document.addEventListener("seeked", (event) => isPlayerVideo(event.target) && event.target.paused && schedule(event.target), true);
+  for (const type of ["play", "playing", "seeking", "emptied"]) {
+    document.addEventListener(type, (event) => event.target instanceof HTMLVideoElement && event.target === (state.video || event.target) && cancel(), true);
+  }
+  document.addEventListener(
+    "keydown",
+    (event) => {
+      if (event.key === "Escape" && state.selected) {
+        state.selected = null;
+        event.stopPropagation();
+        event.preventDefault();
+        render();
+      }
+    },
+    true,
+  );
+
+  // --- person details -------------------------------------------------------
+
+  const people = new Map(); // person_id -> {person, titles} | Promise
+  const personPath = (personId) => `/api/v2/catalog/people/${encodeURIComponent(personId)}`;
+
+  // The first time anyone looks at a person, Silo answers with the little it
+  // has and fetches the biography in the background. Ask again shortly.
+  async function awaitBiography(personId, value, attempt = 0) {
+    if (value.person.bio || attempt >= 3) return;
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    if (people.get(personId) !== value) return;
+    try {
+      value.person = await api(personPath(personId));
+    } catch {
+      return;
+    }
+    if (state.selected === personId) render();
+    return awaitBiography(personId, value, attempt + 1);
+  }
+
+  function loadPerson(personId) {
+    if (!people.has(personId)) {
+      const promise = Promise.all([
+        api(personPath(personId)),
+        api(`/api/v2/catalog?source=person&person_id=${encodeURIComponent(personId)}&limit=18&poster_width=240&skip_total=true`).catch(() => ({ items: [] })),
+      ]).then(([person, titles]) => {
+        const value = { person, titles: titles.items || [], pending: !person.bio };
+        people.set(personId, value);
+        if (state.selected === personId) render();
+        awaitBiography(personId, value).finally(() => {
+          value.pending = false;
+          if (state.selected === personId) render();
+        });
+        return value;
+      });
+      promise.catch((error) => {
+        log("person unavailable", error);
+        people.delete(personId);
+      });
+      people.set(personId, promise);
+    }
+    return people.get(personId);
+  }
+
+  // --- drawing --------------------------------------------------------------
+
+  const STYLE = `
+    :host { all: initial; position: absolute; inset: 0; z-index: 60; pointer-events: none;
+      font-family: inherit; color: #fff; font-size: 14px; line-height: 1.35; -webkit-font-smoothing: antialiased; }
+    * { box-sizing: border-box; }
+    button { font: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0; cursor: pointer; text-align: left; }
+    .stage { position: absolute; }
+    .face { position: absolute; pointer-events: auto; border-radius: 12px;
+      border: 1.5px solid rgba(255,255,255,.85); box-shadow: 0 0 0 1px rgba(0,0,0,.35), inset 0 0 0 1px rgba(0,0,0,.2);
+      transition: border-color .15s, box-shadow .15s; animation: pop .22s ease-out both; }
+    .face.hot, .face:hover { border-color: #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.4), 0 0 0 4px rgba(255,255,255,.22); }
+    .tag { position: absolute; left: 50%; top: calc(100% + 8px); transform: translateX(-50%); white-space: nowrap;
+      padding: 4px 10px; border-radius: 999px; background: rgba(12,12,14,.78); backdrop-filter: blur(12px);
+      border: 1px solid rgba(255,255,255,.14); font-size: 12.5px; font-weight: 600; letter-spacing: .01em; }
+    /* The dock keeps the panel clear of the player's top buttons and its
+       seek bar and transport controls along the bottom. */
+    .dock { position: absolute; top: 84px; bottom: max(150px, 19%); right: 24px; width: min(300px, 44%);
+      display: flex; align-items: center; --from: 12px; }
+    .dock.left { right: auto; left: 24px; --from: -12px; }
+    .dock.wide { width: min(360px, 60%); }
+    .panel { width: 100%; max-height: 100%; display: flex; flex-direction: column; pointer-events: auto;
+      background: rgba(14,14,16,.74); backdrop-filter: blur(22px) saturate(1.2); border: 1px solid rgba(255,255,255,.12);
+      border-radius: 16px; box-shadow: 0 18px 50px rgba(0,0,0,.45); overflow: hidden; animation: slide .24s ease-out both; }
+    .head { display: flex; align-items: center; gap: 8px; padding: 12px 12px 8px 16px; }
+    .head h2 { flex: 1; margin: 0; font-size: 11px; font-weight: 600; letter-spacing: .09em; text-transform: uppercase; color: rgba(255,255,255,.62); }
+    .icon { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; color: rgba(255,255,255,.7); }
+    .icon:hover { background: rgba(255,255,255,.12); color: #fff; }
+    .icon svg { width: 14px; height: 14px; }
+    .list { overflow-y: auto; padding: 0 8px 8px; }
+    .row { display: flex; align-items: center; gap: 12px; width: 100%; padding: 8px; border-radius: 12px; }
+    .row:hover, .row.hot { background: rgba(255,255,255,.1); }
+    .photo { flex: none; width: 46px; height: 46px; border-radius: 50%; object-fit: cover; object-position: 50% 20%; background: rgba(255,255,255,.08); }
+    .who { min-width: 0; flex: 1; }
+    .name { font-weight: 600; font-size: 14.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .role { color: rgba(255,255,255,.62); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .chev { flex: none; color: rgba(255,255,255,.4); }
+    .chev svg { width: 14px; height: 14px; display: block; }
+    .detail { overflow-y: auto; padding: 0 16px 16px; }
+    .hero { display: flex; gap: 14px; align-items: center; margin-bottom: 14px; }
+    .hero .photo { width: 84px; height: 84px; border-radius: 14px; }
+    .hero .name { font-size: 18px; white-space: normal; }
+    .hero .role { white-space: normal; }
+    .facts { color: rgba(255,255,255,.62); font-size: 12.5px; margin-top: 4px; }
+    .bio { color: rgba(255,255,255,.86); font-size: 13.5px; margin: 0 0 6px; white-space: pre-line; }
+    .bio.clamp { display: -webkit-box; -webkit-line-clamp: 7; -webkit-box-orient: vertical; overflow: hidden; }
+    .more { color: rgba(255,255,255,.7); font-size: 12.5px; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+    .more:hover { color: #fff; }
+    h3 { margin: 16px 0 8px; font-size: 11px; font-weight: 600; letter-spacing: .09em; text-transform: uppercase; color: rgba(255,255,255,.62); }
+    .titles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+    .title { display: block; }
+    .title img, .title .blank { width: 100%; aspect-ratio: 2 / 3; border-radius: 8px; object-fit: cover; background: rgba(255,255,255,.08); display: block; }
+    .title span { display: block; margin-top: 4px; font-size: 11px; color: rgba(255,255,255,.7); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .title:hover img { outline: 2px solid rgba(255,255,255,.8); outline-offset: 1px; }
+    .open { display: inline-flex; align-items: center; gap: 6px; margin-top: 16px; padding: 8px 14px; border-radius: 999px;
+      background: rgba(255,255,255,.14); font-weight: 600; font-size: 13px; }
+    .open:hover { background: rgba(255,255,255,.24); }
+    .muted { color: rgba(255,255,255,.55); font-size: 13px; padding: 4px 0 8px; }
+    .busy { position: absolute; right: 24px; top: 24px; display: flex; align-items: center; gap: 8px; padding: 7px 12px;
+      border-radius: 999px; background: rgba(14,14,16,.7); backdrop-filter: blur(14px); border: 1px solid rgba(255,255,255,.12);
+      font-size: 12.5px; color: rgba(255,255,255,.8); animation: fade .2s .6s both; }
+    .spin { width: 12px; height: 12px; border-radius: 50%; border: 2px solid rgba(255,255,255,.25); border-top-color: #fff; animation: spin .8s linear infinite; }
+    @keyframes pop { from { opacity: 0; transform: scale(1.06); } }
+    @keyframes slide { from { opacity: 0; transform: translateX(var(--from)); } }
+    @keyframes fade { from { opacity: 0; } }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) { .face, .panel, .busy { animation: none; } }
+  `;
+
+  const ICON = {
+    close: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/></svg>',
+    back: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3L5 8l5 5"/></svg>',
+    chevron: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3l5 5-5 5"/></svg>',
+  };
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+
+  function iconButton(name, label, onClick) {
+    const button = el("button", "icon");
+    button.type = "button";
+    button.innerHTML = ICON[name];
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.addEventListener("click", onClick);
+    return button;
+  }
+
+  let host = null;
+  let root = null;
+  let resizeObserver = null;
+  let drawnCompact = false;
+
+  // In a small player there is no room for the list beside the picture; the
+  // names on the faces do the same job, and a panel opens only for details.
+  const isCompact = () => Boolean(host) && host.clientWidth < 900;
+
+  function mount(video) {
+    const parent = video.parentElement;
+    if (host && host.parentElement === parent) return;
+    unmount();
+    host = el("div");
+    host.setAttribute("data-cast-lens", "");
+    const shadow = host.attachShadow({ mode: "open" });
+    shadow.append(el("style", null, STYLE));
+    root = el("div");
+    shadow.append(root);
+    // Clicks inside the overlay must not reach the player, which would
+    // treat them as play/pause. Keys are left alone so its shortcuts work.
+    for (const type of ["click", "dblclick", "mousedown", "mouseup", "pointerdown", "pointerup", "touchstart", "touchend", "wheel", "contextmenu"]) {
+      host.addEventListener(type, (event) => event.stopPropagation());
+    }
+    // Keep keyboard focus on the player so Space still resumes playback.
+    host.addEventListener("mousedown", (event) => event.preventDefault());
+    parent.append(host);
+    resizeObserver = new ResizeObserver(() => {
+      if (isCompact() !== drawnCompact) render();
+      else placeStage();
+    });
+    resizeObserver.observe(parent);
+  }
+
+  function unmount() {
+    if (resizeObserver) resizeObserver.disconnect();
+    resizeObserver = null;
+    if (host) host.remove();
+    host = root = null;
+  }
+
+  // Where the picture actually is inside the player, allowing for the bars
+  // of object-fit: contain and the cropping of object-fit: cover.
+  function pictureRect() {
+    const video = state.video;
+    const source = pictureSource(video) || video;
+    const box = video.getBoundingClientRect();
+    const outer = host.getBoundingClientRect();
+    const w = source === video ? video.videoWidth : source.width;
+    const h = source === video ? video.videoHeight : source.height;
+    if (!w || !h || !box.width || !box.height) return null;
+    const cover = getComputedStyle(video).objectFit === "cover";
+    const scale = cover ? Math.max(box.width / w, box.height / h) : Math.min(box.width / w, box.height / h);
+    const width = w * scale;
+    const height = h * scale;
+    return {
+      left: box.left - outer.left + (box.width - width) / 2,
+      top: box.top - outer.top + (box.height - height) / 2,
+      width,
+      height,
+    };
+  }
+
+  function placeStage() {
+    if (!root) return;
+    const stage = root.querySelector(".stage");
+    if (!stage) return;
+    const rect = pictureRect();
+    if (!rect) return;
+    Object.assign(stage.style, {
+      left: `${rect.left}px`,
+      top: `${rect.top}px`,
+      width: `${rect.width}px`,
+      height: `${rect.height}px`,
+    });
+    // Keep the name of a face near the edge of the picture inside the player.
+    const bounds = host.getBoundingClientRect();
+    for (const tag of stage.querySelectorAll(".tag")) {
+      tag.style.transform = "";
+      const box = tag.getBoundingClientRect();
+      const shift = Math.max(bounds.left + 8 - box.left, 0) + Math.min(bounds.right - 8 - box.right, 0);
+      if (shift) tag.style.transform = `translateX(calc(-50% + ${shift}px))`;
+    }
+  }
+
+  function highlight(personId, on) {
+    if (!root) return;
+    for (const node of root.querySelectorAll("[data-person]")) {
+      if (node.dataset.person === personId) node.classList.toggle("hot", on);
+    }
+  }
+
+  function select(personId) {
+    state.selected = personId;
+    if (personId) loadPerson(personId);
+    render();
+  }
+
+  function years(from, to) {
+    const a = new Date(from);
+    const b = to ? new Date(to) : new Date();
+    if (Number.isNaN(a.getTime()) || Number.isNaN(b.getTime())) return null;
+    let age = b.getUTCFullYear() - a.getUTCFullYear();
+    if (b.getUTCMonth() < a.getUTCMonth() || (b.getUTCMonth() === a.getUTCMonth() && b.getUTCDate() < a.getUTCDate())) age--;
+    return age;
+  }
+
+  function formatDate(value) {
+    const date = new Date(value + "T00:00:00Z");
+    if (Number.isNaN(date.getTime())) return value;
+    return date.toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric", timeZone: "UTC" });
+  }
+
+  function openInNewTab(path) {
+    window.open(new URL(path, location.origin).href, "_blank", "noopener");
+  }
+
+  function listView(found) {
+    const panel = el("div", "panel");
+    const head = el("div", "head");
+    head.append(el("h2", null, "On screen"));
+    head.append(
+      iconButton("close", "Hide", () => {
+        state.dismissed = true;
+        render();
+      }),
+    );
+    const list = el("div", "list");
+    for (const { credit } of found) {
+      const row = el("button", "row");
+      row.type = "button";
+      row.dataset.person = credit.person_id;
+      const photo = el("img", "photo");
+      photo.src = credit.photo_url;
+      photo.alt = "";
+      const who = el("div", "who");
+      who.append(el("div", "name", credit.name));
+      if (credit.character) who.append(el("div", "role", credit.character));
+      const chevron = el("span", "chev");
+      chevron.innerHTML = ICON.chevron;
+      row.append(photo, who, chevron);
+      row.addEventListener("click", () => select(credit.person_id));
+      row.addEventListener("mouseenter", () => highlight(credit.person_id, true));
+      row.addEventListener("mouseleave", () => highlight(credit.person_id, false));
+      list.append(row);
+    }
+    panel.append(head, list);
+    return panel;
+  }
+
+  // withList: the list of everyone on screen is there to go back to.
+  function detailView(credit, withList) {
+    const panel = el("div", "panel");
+    const head = el("div", "head");
+    if (withList) head.append(iconButton("back", "Back to everyone on screen", () => select(null)));
+    head.append(el("h2", null, "Cast"));
+    head.append(
+      iconButton("close", "Close", () => {
+        // With no list behind it, closing returns to the names on the faces.
+        if (drawnCompact) return select(null);
+        state.dismissed = true;
+        render();
+      }),
+    );
+
+    const body = el("div", "detail");
+    const loaded = people.get(credit.person_id);
+    const data = loaded && !(loaded instanceof Promise) ? loaded : null;
+    const person = data ? data.person : null;
+
+    const hero = el("div", "hero");
+    const photo = el("img", "photo");
+    photo.src = credit.photo_url || (person && person.photo_url) || "";
+    photo.alt = "";
+    const who = el("div", "who");
+    who.append(el("div", "name", credit.name));
+    if (credit.character) who.append(el("div", "role", `as ${credit.character}`));
+    if (person) {
+      const facts = [];
+      if (person.birth_date) {
+        const age = years(person.birth_date, person.death_date);
+        if (person.death_date) {
+          facts.push(`${formatDate(person.birth_date)} – ${formatDate(person.death_date)}${age != null ? ` (aged ${age})` : ""}`);
+        } else {
+          facts.push(`Born ${formatDate(person.birth_date)}${age != null ? ` (age ${age})` : ""}`);
+        }
+      }
+      if (person.birthplace) facts.push(person.birthplace);
+      for (const fact of facts) who.append(el("div", "facts", fact));
+    }
+    hero.append(photo, who);
+    body.append(hero);
+
+    if (!data) {
+      body.append(el("div", "muted", "Loading…"));
+    } else {
+      if (person.bio) {
+        const bio = el("p", "bio clamp", person.bio);
+        body.append(bio);
+        if (person.bio.length > 420) {
+          const more = el("button", "more", "Read more");
+          more.type = "button";
+          more.addEventListener("click", () => {
+            const clamped = bio.classList.toggle("clamp");
+            more.textContent = clamped ? "Read more" : "Show less";
+          });
+          body.append(more);
+        }
+      } else {
+        body.append(el("div", "muted", data.pending ? "Loading biography…" : "No biography available."));
+      }
+
+      const others = data.titles.filter((title) => title.content_id !== state.itemId).slice(0, 8);
+      if (others.length) {
+        body.append(el("h3", null, "Also in your library"));
+        const grid = el("div", "titles");
+        for (const title of others) {
+          const tile = el("button", "title");
+          tile.type = "button";
+          tile.title = title.year ? `${title.title} (${title.year})` : title.title;
+          if (title.poster_url) {
+            const poster = el("img");
+            poster.src = title.poster_url;
+            poster.alt = "";
+            poster.loading = "lazy";
+            tile.append(poster);
+          } else {
+            tile.append(el("div", "blank"));
+          }
+          tile.append(el("span", null, title.title));
+          tile.addEventListener("click", () => openInNewTab(`/item/${encodeURIComponent(title.content_id)}`));
+          grid.append(tile);
+        }
+        body.append(grid);
+      }
+
+      const open = el("button", "open", "Open full profile");
+      open.type = "button";
+      open.addEventListener("click", () => openInNewTab(`/person/${encodeURIComponent(credit.person_id)}`));
+      body.append(open);
+    }
+
+    panel.append(head, body);
+    return panel;
+  }
+
+  // The panel goes on whichever side hides less of the given faces.
+  function dockSide(found, width) {
+    const band = host.clientWidth < 900 ? 0.45 : 0.3; // about the share of the width the panel covers
+    let left = 0;
+    let right = 0;
+    for (const { face } of found) {
+      const x1 = face.box[0] / width;
+      const x2 = face.box[2] / width;
+      left += Math.max(0, Math.min(x2, band) - Math.max(x1, 0));
+      right += Math.max(0, Math.min(x2, 1) - Math.max(x1, 1 - band));
+    }
+    return left < right ? "left" : "right";
+  }
+
+  function render() {
+    const video = state.video;
+    const active = state.job !== 0 && video && video.isConnected && !state.dismissed;
+    if (!active) {
+      unmount();
+      return;
+    }
+    mount(video);
+    root.replaceChildren();
+
+    if (!state.result) {
+      const busy = el("div", "busy");
+      busy.append(el("div", "spin"), el("span", null, "Identifying cast…"));
+      root.append(busy);
+      return;
+    }
+
+    const { faces, width, height } = state.result;
+    const found = faces
+      .filter((face) => face.id && state.cast.has(face.id))
+      .map((face) => ({ face, credit: state.cast.get(face.id) }));
+    if (!found.length) return;
+
+    const stage = el("div", "stage");
+    for (const { face, credit } of found) {
+      const [x1, y1, x2, y2] = face.box;
+      // Give the outline a little air around the detected face.
+      const padX = (x2 - x1) * 0.12;
+      const padY = (y2 - y1) * 0.12;
+      const marker = el("button", "face");
+      marker.type = "button";
+      marker.dataset.person = credit.person_id;
+      marker.setAttribute("aria-label", credit.name);
+      Object.assign(marker.style, {
+        left: `${((x1 - padX) / width) * 100}%`,
+        top: `${((y1 - padY) / height) * 100}%`,
+        width: `${((x2 - x1 + 2 * padX) / width) * 100}%`,
+        height: `${((y2 - y1 + 2 * padY) / height) * 100}%`,
+      });
+      marker.append(el("span", "tag", credit.name));
+      marker.addEventListener("click", () => select(credit.person_id));
+      marker.addEventListener("mouseenter", () => highlight(credit.person_id, true));
+      marker.addEventListener("mouseleave", () => highlight(credit.person_id, false));
+      stage.append(marker);
+    }
+    root.append(stage);
+    placeStage();
+
+    const selected = state.selected && found.find((entry) => entry.credit.person_id === state.selected);
+    drawnCompact = isCompact();
+    if (selected) {
+      const dock = el("div", `dock wide ${dockSide([selected], width)}`);
+      dock.append(detailView(selected.credit, found.length > 1 && !drawnCompact));
+      root.append(dock);
+    } else if (!drawnCompact) {
+      const dock = el("div", `dock ${dockSide(found, width)}`);
+      dock.append(listView(found));
+      root.append(dock);
+    }
+  }
+})();

@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="strict-origin">
+<title>Silo</title>
+<link rel="icon" href="/favicon.ico">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  iframe { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; background: #000; }
+</style>
+</head>
+<body>
+<iframe id="app" title="Silo" allow="autoplay; fullscreen; picture-in-picture; encrypted-media; clipboard-write"></iframe>
+<script>
+// Cast Lens launcher. Hosts the Silo web app in a same-origin frame and adds
+// the overlay script to it each time it loads. The app itself is untouched.
+(() => {
+  // This page lives at .../plugins/<id>/app; the assets sit beside it.
+  const base = location.pathname.replace(/[^/]*$/, "");
+  const frame = document.getElementById("app");
+
+  // Opened inside itself (the sidebar link clicked from within the frame):
+  // the outer page is already doing the job, so just show the app here.
+  if (window.top !== window.self) {
+    location.replace("/");
+    return;
+  }
+
+  // The app's current page is mirrored into this page's #fragment, so a
+  // reload or a bookmark returns to the same place.
+  function startPath() {
+    let path = "/";
+    try {
+      path = decodeURIComponent(location.hash.slice(1)) || "/";
+    } catch {
+      // malformed fragment: start at the home page
+    }
+    const ok = path.startsWith("/") && !path.startsWith("//") && !path.startsWith("/\\") && !path.startsWith("/api/");
+    return ok ? path : "/";
+  }
+
+  function inside() {
+    try {
+      const doc = frame.contentDocument;
+      return doc && frame.contentWindow.location.origin === location.origin ? doc : null;
+    } catch {
+      return null; // the frame went to another site, such as a sign-in provider
+    }
+  }
+
+  frame.addEventListener("load", () => {
+    const doc = inside();
+    if (!doc || frame.contentWindow.location.pathname.startsWith("/api/")) return;
+    const script = doc.createElement("script");
+    script.src = base + "assets/castlens.js?v=__VERSION__";
+    doc.head.append(script);
+    frame.contentWindow.focus();
+  });
+
+  setInterval(() => {
+    const doc = inside();
+    if (!doc) return;
+    const where = frame.contentWindow.location;
+    if (where.pathname.startsWith("/api/")) return;
+    const fragment = "#" + encodeURI(where.pathname + where.search + where.hash);
+    if (fragment !== location.hash) history.replaceState(null, "", fragment);
+    if (doc.title && doc.title !== document.title) document.title = doc.title;
+  }, 500);
+
+  window.addEventListener("focus", () => frame.contentWindow && frame.contentWindow.focus());
+  frame.src = startPath();
+})();
+</script>
+</body>
+</html>

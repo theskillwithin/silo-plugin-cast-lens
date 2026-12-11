@@ -1,0 +1,45 @@
+{
+  "plugin_id": "theskillwithin.cast-lens",
+  "version": "0.1.0",
+  "checksum": "__CHECKSUM__",
+  "silo_api_version": "v1",
+  "supported_platforms": [
+    { "os": "linux", "arch": "amd64" },
+    { "os": "linux", "arch": "arm64" }
+  ],
+  "category": "Playback",
+  "presentation": {
+    "display_name": "Cast Lens",
+    "summary": "Pause in the web player to see which actors are on screen, with their biography and other titles a click away.",
+    "description_markdown": "Cast Lens recognises the faces in a paused frame by comparing them with the cast photos Silo already has for the title. Recognition runs in your browser; no picture leaves your network.\n\nIt works in the web player only. Open Silo through the **Cast Lens** entry in the sidebar, then pause anything.",
+    "setup_markdown": "No settings. Open **Cast Lens** from the sidebar under Apps and bookmark the page it opens. Titles need cast photos, which come from your metadata provider.",
+    "homepage_url": "https://github.com/theskillwithin/silo-plugin-cast-lens",
+    "source_url": "https://github.com/theskillwithin/silo-plugin-cast-lens",
+    "support_url": "https://github.com/theskillwithin/silo-plugin-cast-lens/issues",
+    "changelog_url": "https://github.com/theskillwithin/silo-plugin-cast-lens/releases",
+    "publisher_name": "theskillwithin",
+    "publisher_url": "https://github.com/theskillwithin"
+  },
+  "capabilities": [
+    {
+      "type": "http_routes.v1",
+      "id": "web",
+      "display_name": "Cast Lens",
+      "description": "Serves the launcher page and the overlay's scripts and models."
+    }
+  ],
+  "http_routes": [
+    {
+      "id": "launch",
+      "method": "GET",
+      "path": "/lens",
+      "access": "authenticated",
+      "navigable": true,
+      "navigation_label": "Cast Lens",
+      "navigation_kind": "user"
+    },
+    { "id": "app", "method": "GET", "path": "/app", "access": "public" },
+    { "id": "assets", "method": "GET", "path": "/assets/*", "access": "public", "static_asset": true }
+  ],
+  "assets": []
+}
