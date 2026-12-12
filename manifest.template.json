@@ -1,6 +1,6 @@
 {
   "plugin_id": "theskillwithin.cast-lens",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "checksum": "__CHECKSUM__",
   "silo_api_version": "v1",
   "supported_platforms": [
@@ -10,9 +10,9 @@
   "category": "Playback",
   "presentation": {
     "display_name": "Cast Lens",
-    "summary": "Pause in the web player to see which actors are on screen, with their biography and other titles a click away.",
-    "description_markdown": "Cast Lens recognises the faces in a paused frame by comparing them with the cast photos Silo already has for the title. Recognition runs in your browser; no picture leaves your network.\n\nIt works in the web player only. Open Silo through the **Cast Lens** entry in the sidebar, then pause anything.",
-    "setup_markdown": "No settings. Open **Cast Lens** from the sidebar under Apps and bookmark the page it opens. Titles need cast photos, which come from your metadata provider.",
+    "summary": "Pause in the web player to see which actors are on screen. Also adds dialogue search, clips, a volume boost and music identification to the player.",
+    "description_markdown": "Cast Lens recognises the faces in a paused frame by comparing them with the cast photos Silo already has for the title. Recognition runs in your browser; no picture leaves your network.\n\nWhile you watch, four buttons in the top right corner of the player search the dialogue and jump to a line, record a clip to share, boost the volume, and name the song that is playing.\n\nIt works in the web player only. Open Silo through the **Cast Lens** entry in the sidebar, then play anything.",
+    "setup_markdown": "Open **Cast Lens** from the sidebar under Apps and bookmark the page it opens. Titles need cast photos, which come from your metadata provider.\n\nNaming songs is off until you turn it on in this plugin's settings, because it sends about ten seconds of the audio that is playing to [AudD](https://audd.io). AudD answers a small number of requests without an account; for regular use, paste an API token from audd.io.",
     "homepage_url": "https://github.com/theskillwithin/silo-plugin-cast-lens",
     "source_url": "https://github.com/theskillwithin/silo-plugin-cast-lens",
     "support_url": "https://github.com/theskillwithin/silo-plugin-cast-lens/issues",
@@ -25,7 +25,7 @@
       "type": "http_routes.v1",
       "id": "web",
       "display_name": "Cast Lens",
-      "description": "Serves the launcher page and the overlay's scripts and models."
+      "description": "Serves the launcher page and the overlay's scripts and models, and passes recordings to the music service."
     }
   ],
   "http_routes": [
@@ -39,7 +39,34 @@
       "navigation_kind": "user"
     },
     { "id": "app", "method": "GET", "path": "/app", "access": "public" },
+    { "id": "music", "method": "GET", "path": "/music", "access": "authenticated" },
+    { "id": "identify", "method": "POST", "path": "/identify", "access": "authenticated" },
     { "id": "assets", "method": "GET", "path": "/assets/*", "access": "public", "static_asset": true }
+  ],
+  "global_config_schema": [
+    {
+      "key": "music",
+      "title": "Music identification",
+      "description": "Names the song playing in the web player by sending a short recording to AudD.",
+      "json_schema": "{\"type\":\"object\",\"properties\":{\"enabled\":{\"type\":\"boolean\"},\"audd_api_token\":{\"type\":\"string\"}},\"additionalProperties\":false}",
+      "admin_form": {
+        "fields": [
+          {
+            "key": "enabled",
+            "label": "Identify music",
+            "description": "When on, pressing the music button in the player sends about ten seconds of the audio that is playing to audd.io.",
+            "control": "ADMIN_FORM_CONTROL_SWITCH"
+          },
+          {
+            "key": "audd_api_token",
+            "label": "AudD API token (optional)",
+            "description": "AudD answers a small number of requests without one. Get a token at audd.io for regular use.",
+            "control": "ADMIN_FORM_CONTROL_PASSWORD",
+            "secret": true
+          }
+        ]
+      }
+    }
   ],
   "assets": []
 }

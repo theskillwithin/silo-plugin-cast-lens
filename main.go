@@ -1,10 +1,12 @@
-// Cast Lens is a Silo plugin that names the actors on screen when playback is
-// paused in the web player.
+// Cast Lens is a Silo plugin that adds to the web player: it names the actors
+// on screen when playback is paused, and offers dialogue search, clips, a
+// volume boost and music identification while watching.
 //
 // Silo plugins run on the server and have no hook into the player, so the
 // plugin's part is small: it serves a launcher page that hosts the Silo web
-// app in a frame and loads the overlay script into it. Recognition itself
-// happens in the browser (see assets/).
+// app in a frame and loads the overlay scripts into it. Nearly everything
+// happens in the browser (see assets/); the one thing done here is passing a
+// recording to the music service (see music.go).
 package main
 
 import (
@@ -31,6 +33,7 @@ var version string
 type routes struct {
 	pluginv1.UnimplementedHttpRoutesServer
 	shell []byte
+	music *music
 }
 
 // shellPage stamps the plugin version into the asset URLs of the launcher
@@ -47,11 +50,19 @@ func shellPage() []byte {
 	return bytes.ReplaceAll(shellHTML, []byte("__VERSION__"), []byte(v))
 }
 
-func (r routes) Handle(_ context.Context, req *pluginv1.HandleHTTPRequest) (*pluginv1.HandleHTTPResponse, error) {
+func (r routes) Handle(ctx context.Context, req *pluginv1.HandleHTTPRequest) (*pluginv1.HandleHTTPResponse, error) {
+	if req.GetPath() == "/identify" {
+		if req.GetMethod() != http.MethodPost {
+			return text(http.StatusMethodNotAllowed, "method not allowed"), nil
+		}
+		return r.music.handleIdentify(ctx, req), nil
+	}
 	if req.GetMethod() != http.MethodGet {
 		return text(http.StatusMethodNotAllowed, "method not allowed"), nil
 	}
 	switch req.GetPath() {
+	case "/music":
+		return r.music.handleStatus(), nil
 	case "/lens":
 		// The sidebar link lands here, behind a five-minute plugin cookie.
 		// Send the browser on to the public copy of the same page so the
@@ -83,7 +94,8 @@ func text(status int, body string) *pluginv1.HandleHTTPResponse {
 }
 
 func main() {
-	runtime.ServeManifest(manifestJSON, version, runtime.CapabilityServers{
-		HttpRoutes: routes{shell: shellPage()},
-	})
+	songs := newMusic()
+	runtime.ServeManifestWithOptions(manifestJSON, version, runtime.CapabilityServers{
+		HttpRoutes: routes{shell: shellPage(), music: songs},
+	}, runtime.WithConfigure(songs.configure))
 }

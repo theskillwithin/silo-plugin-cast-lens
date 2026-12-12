@@ -7,7 +7,8 @@
 (() => {
   "use strict";
   if (window.__castLens) return;
-  window.__castLens = true;
+  // Filled in at the end of this file with what extras.js shares with it.
+  window.__castLens = {};
 
   const BASE = new URL(".", document.currentScript.src).href;
   // "?v=<plugin version>", passed on so the worker's files match this script.
@@ -39,10 +40,24 @@
     return found;
   }
 
+  // The player asks the server how to play a title and gets back a plan: the
+  // session, the file, where its subtitles are. The latest one is kept here.
+  const playback = { sessionId: null, plan: null };
+  const PLAN_PATH = /^\/api\/v2\/playback\/(start|[^/]+\/replan)$/;
+
+  function notePlan(decision) {
+    const plan = decision && decision.playback_plan;
+    if (!plan) return;
+    playback.plan = plan;
+    playback.sessionId = decision.session_id || plan.session_id || playback.sessionId;
+  }
+
   const nativeFetch = window.fetch;
   window.fetch = function (input, init) {
+    let plans = false;
     try {
       const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+      plans = PLAN_PATH.test(url.pathname);
       if (url.origin === location.origin && url.pathname.startsWith("/api/v2/")) {
         const found = {
           ...(input instanceof Request ? readHeaders(input.headers) : {}),
@@ -57,21 +72,40 @@
     } catch {
       // Never let the observer break the app's request.
     }
-    return nativeFetch.apply(this, arguments);
+    const answer = nativeFetch.apply(this, arguments);
+    if (plans) {
+      answer
+        .then((response) => response.clone().json())
+        .then(notePlan)
+        .catch(() => {});
+    }
+    return answer;
   };
 
-  async function api(path) {
+  // A page loaded straight onto a title can ask for its plan before this
+  // script is in. The launcher page keeps those answers until it is.
+  for (const early of window.__castLensEarly || []) early.then(notePlan);
+  window.__castLensEarly = null;
+
+  // A request to the server as the signed-in user. It resolves to the
+  // response whatever its status, after one more try if the token had expired.
+  async function request(path, init = {}) {
     await authReady;
     for (let attempt = 0; ; attempt++) {
       const sent = auth.authorization;
-      const response = await nativeFetch(path, { headers: { ...auth, accept: "application/json" } });
-      if (response.ok) return response.json();
-      if (response.status !== 401 || attempt > 0) throw new Error(`${path}: HTTP ${response.status}`);
+      const response = await nativeFetch(path, { ...init, headers: { ...auth, ...init.headers } });
+      if (response.status !== 401 || attempt > 0) return response;
       // The token expired; the app refreshes it on its next call.
       for (let waited = 0; waited < 8000 && auth.authorization === sent; waited += 250) {
         await new Promise((resolve) => setTimeout(resolve, 250));
       }
     }
+  }
+
+  async function api(path) {
+    const response = await request(path, { headers: { accept: "application/json" } });
+    if (!response.ok) throw new Error(`${path}: HTTP ${response.status}`);
+    return response.json();
   }
 
   // --- worker ---------------------------------------------------------------
@@ -109,6 +143,7 @@
     result: null,
     selected: null, // person_id shown in the detail view
     dismissed: false,
+    held: false, // another panel has the player; do not name anyone
   };
   let jobCounter = 0;
   let settleTimer = 0;
@@ -216,7 +251,7 @@
   }
 
   async function analyze(video) {
-    if (!state.itemId || !video.isConnected || !video.paused || video.seeking || video.ended) return;
+    if (state.held || !state.itemId || !video.isConnected || !video.paused || video.seeking || video.ended) return;
     const source = pictureSource(video);
     if (!source) return;
     const job = ++jobCounter;
@@ -385,7 +420,7 @@
     .open:hover { background: rgba(255,255,255,.24); }
     .muted { color: rgba(255,255,255,.55); font-size: 13px; padding: 4px 0 8px; }
     .retry { margin-top: 0; }
-    .busy { position: absolute; right: 24px; top: 24px; display: flex; align-items: center; gap: 8px; padding: 7px 12px;
+    .busy { position: absolute; right: 24px; top: 76px; display: flex; align-items: center; gap: 8px; padding: 7px 12px;
       border-radius: 999px; background: rgba(14,14,16,.7); backdrop-filter: blur(14px); border: 1px solid rgba(255,255,255,.12);
       font-size: 12.5px; color: rgba(255,255,255,.8); animation: fade .2s .6s both; }
     .spin { width: 12px; height: 12px; border-radius: 50%; border: 2px solid rgba(255,255,255,.25); border-top-color: #fff; animation: spin .8s linear infinite; }
@@ -777,4 +812,21 @@
       root.append(dock);
     }
   }
+
+  // --- shared with extras.js -------------------------------------------------
+
+  Object.assign(window.__castLens, {
+    base: BASE,
+    version: VERSION,
+    log,
+    request,
+    watchId: currentWatchId,
+    playback,
+    softwarePicture,
+    // While another panel is open over the player, pausing names no one.
+    hold(on) {
+      state.held = Boolean(on);
+      if (state.held) cancel();
+    },
+  });
 })();

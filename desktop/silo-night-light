@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Turns the night light off while Silo is playing, and back on afterwards.
+#
+# A web page cannot change the screen's colour temperature, so this runs on
+# the computer you watch on, not on the Silo server. It is for Hyprland
+# desktops whose night light is hyprsunset (Omarchy's is). It needs only
+# hyprctl and busctl, which such a desktop already has.
+#
+# Browsers announce what they are playing on the session bus (MPRIS). Every
+# couple of seconds this looks there for a browser playing a page whose title
+# matches. If the night light is on then, it is turned off and its
+# temperature remembered; a few seconds after playback stops, it is put back.
+# A night light that is off, or not running, is left alone.
+#
+#   silo-night-light            # run until stopped (Ctrl-C puts the light back)
+#
+# Settings, as environment variables:
+#   SILO_NIGHT_LIGHT_TITLE     what the playing page's title must match
+#                              (a regular expression; default "Silo")
+#   SILO_NIGHT_LIGHT_INTERVAL  seconds between looks (default 2)
+#   SILO_NIGHT_LIGHT_GRACE     seconds playback must have stopped before the
+#                              light comes back (default 5)
+set -u
+
+TITLE="${SILO_NIGHT_LIGHT_TITLE:-Silo}"
+INTERVAL="${SILO_NIGHT_LIGHT_INTERVAL:-2}"
+GRACE="${SILO_NIGHT_LIGHT_GRACE:-5}"
+
+# At or above this, the night light counts as off (as Omarchy counts it).
+OFF_FROM=6000
+OFF_TEMP=6500
+
+MPRIS_PATH=/org/mpris/MediaPlayer2
+MPRIS_PLAYER=org.mpris.MediaPlayer2.Player
+
+# The night light's temperature, or nothing when hyprsunset is not running.
+temperature() {
+  local output
+  output=$(hyprctl hyprsunset temperature 2>/dev/null) || return
+  [[ $output =~ ^[0-9]+$ ]] && printf '%s\n' "$output"
+}
+
+set_temperature() {
+  hyprctl hyprsunset temperature "$1" >/dev/null 2>&1
+  # Even 6500 K tints the picture a little: off means no change at all.
+  (($1 >= OFF_FROM)) && hyprctl hyprsunset identity >/dev/null 2>&1
+  # Omarchy's bar shows the night light's state.
+  command -v omarchy-shell >/dev/null 2>&1 && omarchy-shell -q nightlight refresh >/dev/null 2>&1
+  return 0
+}
+
+# Succeeds when a player on the session bus is playing a matching title.
+playing() {
+  local name status metadata
+  while read -r name _; do
+    [[ $name == org.mpris.MediaPlayer2.* ]] || continue
+    status=$(busctl --user get-property "$name" "$MPRIS_PATH" "$MPRIS_PLAYER" PlaybackStatus 2>/dev/null) || continue
+    [[ $status == 's "Playing"' ]] || continue
+    metadata=$(busctl --user get-property "$name" "$MPRIS_PATH" "$MPRIS_PLAYER" Metadata 2>/dev/null) || continue
+    [[ $metadata =~ \"xesam:title\"\ s\ \"([^\"]*)\" ]] || continue
+    [[ ${BASH_REMATCH[1]} =~ $TITLE ]] && return 0
+  done < <(busctl --user list --no-legend 2>/dev/null)
+  return 1
+}
+
+saved=""   # the temperature the light was turned off from, while it is off
+stopped="" # when playback was last seen to stop
+
+restore() {
+  local now
+  [[ -n $saved ]] || return 0
+  now=$(temperature)
+  # Still off, as it was left: put it back. Anything else is the user's
+  # own change since, and stays.
+  if [[ -n $now ]] && ((now >= OFF_FROM)); then
+    set_temperature "$saved"
+    echo "night light back on ($saved K)"
+  fi
+  saved=""
+}
+
+trap 'restore; exit 0' INT TERM
+
+while true; do
+  if playing; then
+    stopped=""
+    now=$(temperature)
+    if [[ -n $now ]] && ((now < OFF_FROM)); then
+      saved=$now
+      set_temperature "$OFF_TEMP"
+      echo "night light off while Silo plays (was $saved K)"
+    fi
+  elif [[ -n $saved ]]; then
+    [[ -n $stopped ]] || stopped=$SECONDS
+    ((SECONDS - stopped >= GRACE)) && restore
+  fi
+  sleep "$INTERVAL"
+done
