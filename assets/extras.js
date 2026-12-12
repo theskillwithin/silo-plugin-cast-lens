@@ -251,7 +251,11 @@
     const software = lens.softwarePicture(target);
     const from = software || target;
     if (software && !(software instanceof HTMLCanvasElement)) return null;
-    return from.captureStream ? from.captureStream() : null;
+    try {
+      return from.captureStream ? from.captureStream() : null;
+    } catch {
+      return null; // a picture the browser will not let a page copy
+    }
   }
 
   // --- volume boost ----------------------------------------------------------
@@ -768,13 +772,15 @@
     }
     const wasPaused = target.paused;
     const back = titleTime();
-    const sound = tapSound(graph);
     clip.phase = "recording";
     clip.message = "";
     drawClip();
+    let sound = null;
+    let deadline = null;
     let recorded = null;
     let cutShort = "";
     try {
+      sound = tapSound(graph);
       target.pause();
       await seekTo(start);
       if (job.cancelled || target !== video) throw new Error("cancelled");
@@ -788,13 +794,13 @@
       const chunks = [];
       recorder.addEventListener("dataavailable", (event) => event.data.size && chunks.push(event.data));
       const stopped = new Promise((resolve) => recorder.addEventListener("stop", resolve));
-      recorder.start(500);
-      await target.play();
-      const began = performance.now();
       // The recording runs in real time, so a stream that stalls or plays
-      // slowly must not stretch it: not far past the stretch's own length,
-      // and never past the longest clip.
+      // slowly must not stretch it: it ends not far past the stretch's own
+      // length, and never past the longest clip, whatever playback does.
       const patience = Math.min((end - start) * 1.5 + 5, MAX_CLIP_SECONDS) * 1000;
+      recorder.start(500);
+      deadline = setTimeout(() => recorder.state !== "inactive" && recorder.stop(), patience);
+      await Promise.race([target.play(), stopped]);
       for (;;) {
         await sleep(40);
         if (job.cancelled || target !== video) break;
@@ -806,7 +812,7 @@
           cutShort = "stopped early because playback was paused";
           break;
         }
-        if (performance.now() - began > patience) {
+        if (recorder.state === "inactive") {
           if (at < end - 0.5) cutShort = "stopped early because playback fell behind";
           break;
         }
@@ -824,7 +830,8 @@
         clip.message = "The clip could not be recorded.";
       }
     } finally {
-      sound.close();
+      clearTimeout(deadline);
+      if (sound) sound.close();
       for (const track of capture.getTracks()) track.stop();
       try {
         if (target === video) {
