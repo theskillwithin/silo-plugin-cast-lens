@@ -173,6 +173,10 @@ func (m *music) identify(ctx context.Context, contentType string, sample []byte)
 		return nil, fmt.Errorf("the music service answered with HTTP %d", resp.StatusCode)
 	}
 	if answer.Status != "success" {
+		// 901: AudD answers only so many requests that carry no token.
+		if answer.Error != nil && answer.Error.Code == 901 {
+			return nil, errors.New("AudD's allowance for use without an account is used up. An administrator can add an AudD API token in the Cast Lens plugin's settings.")
+		}
 		if answer.Error != nil && answer.Error.Message != "" {
 			return nil, fmt.Errorf("the music service refused the request: %s", answer.Error.Message)
 		}

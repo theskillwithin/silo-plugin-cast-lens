@@ -128,7 +128,7 @@ func TestIdentifyWithoutATokenSendsNone(t *testing.T) {
 func TestIdentifyReportsNoMatchAndErrors(t *testing.T) {
 	for answer, want := range map[string]string{
 		`{"status":"success","result":null}`:                                            "none",
-		`{"status":"error","error":{"error_code":901,"error_message":"limit reached"}}`: "error",
+		`{"status":"error","error":{"error_code":300,"error_message":"bad recording"}}`: "error",
 		`<html>bad gateway</html>`:                                                      "error",
 	} {
 		m := musicWith(t, &fakeAudD{answer: answer}, map[string]any{"enabled": true})
@@ -140,9 +140,14 @@ func TestIdentifyReportsNoMatchAndErrors(t *testing.T) {
 			t.Errorf("answer %s: no message", answer)
 		}
 	}
-	m := musicWith(t, &fakeAudD{answer: `{"status":"error","error":{"error_code":901,"error_message":"limit reached"}}`}, map[string]any{"enabled": true})
-	if _, result := identify(t, m, "1", []byte("audio")); !strings.Contains(result.Message, "limit reached") {
+	m := musicWith(t, &fakeAudD{answer: `{"status":"error","error":{"error_code":300,"error_message":"bad recording"}}`}, map[string]any{"enabled": true})
+	if _, result := identify(t, m, "1", []byte("audio")); !strings.Contains(result.Message, "bad recording") {
 		t.Errorf("message %q does not carry the service's reason", result.Message)
+	}
+	// What AudD answers once its allowance for requests without a token is used up.
+	m = musicWith(t, &fakeAudD{answer: `{"status":"error","error":{"error_code":901,"error_message":"Recognition failed: authorization failed: no api_token passed and the limit was reached."}}`}, map[string]any{"enabled": true})
+	if _, result := identify(t, m, "1", []byte("audio")); result.Status != "error" || !strings.Contains(result.Message, "API token in the Cast Lens plugin's settings") {
+		t.Errorf("used-up allowance: %q %q does not point at the token setting", result.Status, result.Message)
 	}
 }
 
