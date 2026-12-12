@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -11,21 +12,27 @@ import (
 
 func handle(t *testing.T, method, path string) *pluginv1.HandleHTTPResponse {
 	t.Helper()
-	resp, err := routes{shell: shellPage()}.Handle(context.Background(), &pluginv1.HandleHTTPRequest{Method: method, Path: path})
+	resp, err := routes{shell: shellPage(), music: newMusic()}.Handle(context.Background(), &pluginv1.HandleHTTPRequest{Method: method, Path: path})
 	if err != nil {
 		t.Fatalf("Handle(%s %s): %v", method, path, err)
 	}
 	return resp
 }
 
-func TestAppServesLauncherWithVersionedScript(t *testing.T) {
+func TestAppServesLauncherWithVersionedScripts(t *testing.T) {
 	resp := handle(t, "GET", "/app")
 	if resp.GetStatusCode() != 200 || !strings.HasPrefix(resp.GetHeaders()["Content-Type"], "text/html") {
 		t.Fatalf("got %d %q", resp.GetStatusCode(), resp.GetHeaders()["Content-Type"])
 	}
 	body := string(resp.GetBody())
-	if strings.Contains(body, "__VERSION__") || !strings.Contains(body, "assets/castlens.js?v=") {
-		t.Fatalf("launcher page does not carry a versioned script URL")
+	// The launcher loads both scripts, at addresses that change with the version.
+	for _, want := range []string{`"castlens.js"`, `"extras.js"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("launcher page lacks %s", want)
+		}
+	}
+	if !regexp.MustCompile(`"\?v=\d+\.\d+\.\d+"`).MatchString(body) {
+		t.Fatalf("launcher page does not put the version in its script addresses")
 	}
 }
 
@@ -60,7 +67,7 @@ func TestManifestDeclaresRoutes(t *testing.T) {
 			t.Fatalf("navigable route %s is public", route.GetPath())
 		}
 	}
-	for path, want := range map[string]string{"/lens": "authenticated", "/app": "public", "/assets/*": "public"} {
+	for path, want := range map[string]string{"/lens": "authenticated", "/app": "public", "/assets/*": "public", "/music": "authenticated", "/identify": "authenticated"} {
 		if access[path] != want {
 			t.Fatalf("route %s: access %q, want %q", path, access[path], want)
 		}

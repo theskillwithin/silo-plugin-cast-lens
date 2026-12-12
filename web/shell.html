@@ -66,11 +66,73 @@
   frame.addEventListener("load", () => {
     const doc = inside();
     if (!doc || !isAppPath(frame.contentWindow.location.pathname)) return;
-    const script = doc.createElement("script");
-    script.src = base + "assets/castlens.js?v=__VERSION__";
-    doc.head.append(script);
+    for (const name of ["castlens.js", "extras.js"]) {
+      const script = doc.createElement("script");
+      script.src = base + "assets/" + name + "?v=__VERSION__";
+      script.async = false; // run in this order
+      doc.head.append(script);
+    }
     frame.contentWindow.focus();
   });
+
+  // A page opened straight onto a title makes its first requests, and asks
+  // the server how to play the title, before the scripts above are in. Each
+  // new page in the frame gets this small watch on its requests as soon as
+  // it exists. It keeps the last few requests to the API (castlens.js
+  // learns the app's credentials from them) and the answers that say how
+  // to play, for castlens.js to collect.
+  setInterval(() => {
+    let win;
+    try {
+      win = frame.contentWindow;
+      if (win.__castLensEarly !== undefined || win.location.origin !== location.origin || !isAppPath(win.location.pathname)) return;
+    } catch {
+      return; // another site
+    }
+    win.__castLensEarly = { calls: [], plans: [] };
+    // Likewise, note where the page's sound meets the speakers: Silo's
+    // software decoder builds that before extras.js can ask, and the volume
+    // boost goes in at that point. Noted only; nothing is changed here.
+    try {
+      const outputs = (win.__castLensOutputs = []);
+      const connect = win.AudioNode.prototype.connect;
+      win.AudioNode.prototype.connect = function (to) {
+        const result = connect.apply(this, arguments);
+        try {
+          if (to instanceof win.AudioDestinationNode && !outputs.some((output) => output.from === this)) {
+            // The decoder closes its sound when a title ends: drop those.
+            for (let i = outputs.length - 1; i >= 0; i--) {
+              if (outputs[i].to.context.state === "closed") outputs.splice(i, 1);
+            }
+            outputs.push({ from: this, to });
+          }
+        } catch {
+          // never in the way of the app's sound
+        }
+        return result;
+      };
+    } catch {
+      // no Web Audio: the extras that need it say so
+    }
+    const fetch = win.fetch;
+    win.fetch = function (input, init) {
+      const answer = fetch.apply(this, arguments);
+      try {
+        const url = typeof input === "string" ? input : input && input.url ? input.url : String(input);
+        const kept = win.__castLensEarly;
+        if (kept && url.includes("/api/v2/")) {
+          kept.calls.push([input, init]);
+          if (kept.calls.length > 8) kept.calls.shift();
+        }
+        if (kept && /\/api\/v2\/playback\/(start|[^/]+\/replan)(\?|$)/.test(url)) {
+          kept.plans.push(answer.then((response) => response.clone().json()).catch(() => null));
+        }
+      } catch {
+        // never in the way of the app's request
+      }
+      return answer;
+    };
+  }, 20);
 
   setInterval(() => {
     const doc = inside();

@@ -13,6 +13,18 @@ dates and the other titles of theirs in your library.
 
 Recognition runs entirely in your browser. It works in the web player only.
 
+It also adds four buttons to the player, for while you watch:
+
+- **Dialogue search**: find a line in the subtitles and jump to it.
+- **Clips**: record up to a minute of the title to a video file to share.
+- **Volume boost**: 150%, 200% or 300% for quiet films.
+- **Music**: name the song that is playing.
+
+And for the computer you watch on, a small helper turns the
+[night light off during playback](#night-light).
+
+![Searching the dialogue for a phrase, with the matching lines listed](docs/dialogue.png)
+
 ## How it works
 
 Silo plugins run on the server and have no way to add anything to the player.
@@ -30,9 +42,9 @@ When the video is paused the script:
    already has for the title, and names the faces that clearly match one cast
    member.
 
-Nothing is sent anywhere: the picture never leaves the browser, and the only
-requests are to your own Silo server and to wherever its cast photos are
-hosted. Vectors for cast photos are cached in the browser (IndexedDB).
+Recognition sends nothing anywhere: the picture never leaves the browser, and
+the only requests are to your own Silo server and to wherever its cast photos
+are hosted. Vectors for cast photos are cached in the browser (IndexedDB).
 
 ## Install
 
@@ -44,7 +56,12 @@ hosted. Vectors for cast photos are cached in the browser (IndexedDB).
    under **Installed** as *Unverified*, which is what Silo calls any plugin
    installed from a file.
 
-There are no settings. To update, upload a newer zip the same way.
+To update, upload a newer zip the same way. Settings are kept.
+
+The one setting is for naming songs, which is off until an administrator turns
+it on: open **Admin > Integrations > Plugins > Cast Lens**, switch on
+**Identify music** and press **Save config**. See [Music](#music) for what it
+sends and where.
 
 ## Use
 
@@ -57,6 +74,88 @@ place of the plain Silo address. Then play something and pause.
   half a second after you pause.
 - Click a name or an outlined face for details. **Esc** goes back, the **×**
   hides the panel until the next pause, and **Space** resumes as usual.
+
+## The player buttons
+
+They sit in the top right corner of the player and appear and fade with the
+player's own controls. **Esc** closes an open panel.
+
+### Dialogue search
+
+Type a word or a phrase. The matching lines of the subtitle track are listed
+with their times; click one (or press **Enter** for the first) and the player
+jumps to half a second before it. With nothing typed it lists the lines around
+the current moment. If the title has several text tracks, pick one at the top.
+
+It reads the subtitle tracks Silo already offers for the title, so it needs
+subtitles stored as text (SRT, ASS, WebVTT, or text tracks inside the file).
+Subtitles stored as pictures (PGS, VobSub) cannot be searched.
+
+### Clips
+
+![The clip panel with a finished clip ready to download](docs/clip.png)
+
+Set a start and an end (it begins with the last fifteen seconds), then
+**Record**. The player plays that stretch again while your browser records the
+picture and the sound, then returns to where you were. The result can be
+downloaded, or shared with the system's share sheet where the browser has one.
+
+- A clip takes as long to make as it is long, and is at most 60 seconds.
+- It is recorded at the size the player is showing, so go full screen first
+  for the sharpest result. Subtitles and the player's controls are not in it.
+- The format is whatever your browser can record: MP4 (H.264) in current
+  Chrome, otherwise WebM.
+- Nothing is uploaded and the server does no work: the clip exists only in
+  your browser until you save it.
+
+### Volume boost
+
+Each press steps through 150%, 200%, 300% and off. A limiter keeps a boosted
+soundtrack from crackling. The level is remembered by the browser and applied
+to the next title too.
+
+### Music
+
+![The music panel naming the song that is playing](docs/music.png)
+
+Press the button while the music is playing. Your browser records about nine
+seconds of the soundtrack and the plugin passes it to
+[AudD](https://audd.io), a music recognition service, which answers with the
+title, artist and album.
+
+This is the one feature that sends anything outside your network, so it is
+off until an administrator turns it on in the plugin's settings. Then, each
+time someone presses the button, that recording (sound only, about 100 kB)
+goes from your Silo server to `api.audd.io`. Nothing is sent otherwise. AudD
+answers a small number of requests without an account; for regular use, get
+an API token at audd.io and paste it into the plugin's settings.
+
+It works best when the music is clear of dialogue.
+
+## Night light
+
+Warm screen colours at night are good for reading and bad for films. A web
+page has no way to change them, so this part is not in the plugin: it is a
+small script for the computer you watch on,
+[`desktop/silo-night-light`](desktop/silo-night-light). It is for Linux
+desktops running Hyprland with hyprsunset as the night light, which is what
+[Omarchy](https://omarchy.org) has. There is no equivalent here for Night
+Shift on a Mac or Night light on Windows.
+
+While a browser is playing something in Silo it turns the night light off, and
+a few seconds after you pause or stop it turns it back on at the temperature
+it had. A night light that is already off is left alone.
+
+To use it, copy the script somewhere, make it executable and start it with
+your session. On Omarchy that is one line in `~/.config/hypr/autostart.lua`:
+
+```lua
+o.launch_on_start("/path/to/silo-night-light")
+```
+
+It recognises Silo by the page title, which ends in "Silo". If you have
+renamed your server, set `SILO_NIGHT_LIGHT_TITLE` to a pattern that matches
+its titles. The other settings are described at the top of the script.
 
 ## Limits
 
@@ -75,6 +174,12 @@ place of the plain Silo address. Then play something and pause.
   the browser will not let a script read them, and nothing is shown.
 - A face low in the picture, where the player's seek bar and buttons are, is
   named but cannot be clicked; use the list beside the picture instead.
+- **Sound from another address.** Boost, clips and music need to process the
+  title's sound. If your streams come from a different address than the web
+  app without CORS headers, the browser keeps the sound out of reach and
+  those three say so.
+- The player buttons were tested in Chrome only. Clips need a browser that
+  can record from a playing video, which not every browser can.
 - A sign-in provider that refuses to be shown inside a frame (some OIDC
   providers) cannot be used from the launcher page. Sign in at the plain Silo
   address first; the session carries over.
@@ -97,8 +202,8 @@ Run the build once before the tests: it writes `manifest.json`, which the Go
 code embeds, and fetches the models.
 
 ```sh
-npm test                    # matching and geometry
-go test ./...               # the plugin's routes and manifest
+npm test                    # matching, geometry, subtitle search, the night light helper
+go test ./...               # the plugin's routes, manifest and music lookup
 node test/recognize.mjs <portraits-dir> <frames-dir>   # try it on your own stills
 ```
 
@@ -107,10 +212,14 @@ Layout:
 | Path | What it is |
 | --- | --- |
 | `main.go` | The plugin: serves the launcher page. |
-| `web/shell.html` | The launcher page that frames Silo and loads the overlay. |
+| `music.go` | Passes a recording to AudD and returns the song. |
+| `web/shell.html` | The launcher page that frames Silo and loads the scripts. |
 | `assets/castlens.js` | The overlay: pause handling, drawing, the detail panel. |
+| `assets/extras.js` | The player buttons: dialogue search, clips, boost, music. |
+| `assets/dialogue.mjs` | Subtitle parsing and search. |
 | `assets/worker.mjs` | Runs the models off the main thread; caches portrait vectors. |
 | `assets/face.mjs` | Detection, alignment, recognition and matching. |
+| `desktop/silo-night-light` | The night light helper for Hyprland desktops. |
 
 ## Bundled components
 
