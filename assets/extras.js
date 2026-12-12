@@ -233,7 +233,16 @@
   function tapSound(graph) {
     const tap = graph.context.createMediaStreamDestination();
     graph.source.connect(tap);
-    return { stream: tap.stream, close: () => graph.source.disconnect(tap) };
+    return {
+      stream: tap.stream,
+      close() {
+        try {
+          graph.source.disconnect(tap);
+        } catch {
+          // already disconnected: the software decoder does that when its title closes
+        }
+      },
+    };
   }
 
   // The picture as a stream to record: the software decoder's canvas when it
@@ -242,7 +251,7 @@
     const software = lens.softwarePicture(target);
     const from = software || target;
     if (software && !(software instanceof HTMLCanvasElement)) return null;
-    return from.captureStream ? from.captureStream() : from.mozCaptureStream ? from.mozCaptureStream() : null;
+    return from.captureStream ? from.captureStream() : null;
   }
 
   // --- volume boost ----------------------------------------------------------
@@ -645,7 +654,7 @@
   const clip = { start: null, end: null, phase: "edit", job: null, file: null, url: null, message: "" };
 
   function openClip() {
-    if (clip.phase !== "done") {
+    if (clip.phase !== "done" && !clip.job) {
       clip.phase = "edit";
       clip.message = "";
       if (clip.start === null) {
@@ -741,6 +750,8 @@
   }
 
   async function recordClip() {
+    if (clip.job) return;
+    const job = (clip.job = { cancelled: false });
     const target = video;
     const { start, end } = clip;
     const type = window.MediaRecorder ? CLIP_TYPES.find((candidate) => MediaRecorder.isTypeSupported(candidate)) : null;
@@ -751,10 +762,10 @@
       graph = await graphFor(target);
     } catch (error) {
       if (capture) for (const track of capture.getTracks()) track.stop();
+      clip.job = null;
       clip.message = error.message;
       return drawClip();
     }
-    const job = (clip.job = { cancelled: false });
     const wasPaused = target.paused;
     const back = titleTime();
     const sound = tapSound(graph);
@@ -780,21 +791,23 @@
       recorder.start(500);
       await target.play();
       const began = performance.now();
-      // A stream that stalls must not record for ever.
-      const patience = (end - start) * 2500 + 15000;
+      // The recording runs in real time, so a stream that stalls or plays
+      // slowly must not stretch it: not far past the stretch's own length,
+      // and never past the longest clip.
+      const patience = Math.min((end - start) * 1.5 + 5, MAX_CLIP_SECONDS) * 1000;
       for (;;) {
         await sleep(40);
+        if (job.cancelled || target !== video) break;
         const at = titleTime();
         const meter = slot.querySelector(".meter i");
         if (meter) meter.style.width = `${Math.max(0, Math.min(1, (at - start) / (end - start))) * 100}%`;
         if (at >= end || target.ended) break;
-        if (job.cancelled || target !== video) break;
         if (target.paused && !target.seeking) {
           cutShort = "stopped early because playback was paused";
           break;
         }
         if (performance.now() - began > patience) {
-          cutShort = "stopped early because the stream stalled";
+          if (at < end - 0.5) cutShort = "stopped early because playback fell behind";
           break;
         }
       }
@@ -813,12 +826,15 @@
     } finally {
       sound.close();
       for (const track of capture.getTracks()) track.stop();
-      if (target === video) {
-        target.pause();
-        await seekTo(back);
-        if (!wasPaused && target === video) target.play().catch(() => {});
+      try {
+        if (target === video) {
+          target.pause();
+          await seekTo(back);
+          if (!wasPaused && target === video) target.play().catch(() => {});
+        }
+      } finally {
+        clip.job = null;
       }
-      clip.job = null;
     }
     if (recorded) {
       if (clip.url) URL.revokeObjectURL(clip.url);

@@ -52,12 +52,11 @@
     playback.sessionId = decision.session_id || plan.session_id || playback.sessionId;
   }
 
-  const nativeFetch = window.fetch;
-  window.fetch = function (input, init) {
-    let plans = false;
+  // Learns the credentials from one of the app's requests. True when the
+  // request is one whose answer is a plan.
+  function noteCall(input, init) {
     try {
       const url = new URL(input instanceof Request ? input.url : String(input), location.href);
-      plans = PLAN_PATH.test(url.pathname);
       if (url.origin === location.origin && url.pathname.startsWith("/api/v2/")) {
         const found = {
           ...(input instanceof Request ? readHeaders(input.headers) : {}),
@@ -69,9 +68,15 @@
           authSeen();
         }
       }
+      return PLAN_PATH.test(url.pathname);
     } catch {
-      // Never let the observer break the app's request.
+      return false; // never let the observer break the app's request
     }
+  }
+
+  const nativeFetch = window.fetch;
+  window.fetch = function (input, init) {
+    const plans = noteCall(input, init);
     const answer = nativeFetch.apply(this, arguments);
     if (plans) {
       answer
@@ -82,10 +87,15 @@
     return answer;
   };
 
-  // A page loaded straight onto a title can ask for its plan before this
-  // script is in. The launcher page keeps those answers until it is.
-  for (const early of window.__castLensEarly || []) early.then(notePlan);
+  // A page loaded straight onto a title makes its first requests, the one
+  // for its plan among them, before this script is in. The launcher page
+  // keeps the last of those requests and the plans until it is.
+  const early = window.__castLensEarly;
   window.__castLensEarly = null;
+  if (early) {
+    for (const [input, init] of early.calls) noteCall(input, init);
+    for (const plan of early.plans) plan.then(notePlan);
+  }
 
   // A request to the server as the signed-in user. It resolves to the
   // response whatever its status, after one more try if the token had expired.

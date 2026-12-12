@@ -75,10 +75,12 @@
     frame.contentWindow.focus();
   });
 
-  // A page opened straight onto a title asks the server how to play it
-  // before the scripts above are in. Each new page in the frame gets this
-  // small watch on its requests as soon as it exists, which keeps those
-  // answers for castlens.js to collect.
+  // A page opened straight onto a title makes its first requests, and asks
+  // the server how to play the title, before the scripts above are in. Each
+  // new page in the frame gets this small watch on its requests as soon as
+  // it exists. It keeps the last few requests to the API (castlens.js
+  // learns the app's credentials from them) and the answers that say how
+  // to play, for castlens.js to collect.
   setInterval(() => {
     let win;
     try {
@@ -87,7 +89,7 @@
     } catch {
       return; // another site
     }
-    win.__castLensEarly = [];
+    win.__castLensEarly = { calls: [], plans: [] };
     // Likewise, note where the page's sound meets the speakers: Silo's
     // software decoder builds that before extras.js can ask, and the volume
     // boost goes in at that point. Noted only; nothing is changed here.
@@ -113,13 +115,17 @@
       // no Web Audio: the extras that need it say so
     }
     const fetch = win.fetch;
-    win.fetch = function (input) {
+    win.fetch = function (input, init) {
       const answer = fetch.apply(this, arguments);
       try {
         const url = typeof input === "string" ? input : input && input.url ? input.url : String(input);
         const kept = win.__castLensEarly;
+        if (kept && url.includes("/api/v2/")) {
+          kept.calls.push([input, init]);
+          if (kept.calls.length > 8) kept.calls.shift();
+        }
         if (kept && /\/api\/v2\/playback\/(start|[^/]+\/replan)(\?|$)/.test(url)) {
-          kept.push(answer.then((response) => response.clone().json()).catch(() => null));
+          kept.plans.push(answer.then((response) => response.clone().json()).catch(() => null));
         }
       } catch {
         // never in the way of the app's request
