@@ -1,6 +1,6 @@
 {
   "plugin_id": "theskillwithin.cast-lens",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "checksum": "__CHECKSUM__",
   "silo_api_version": "v1",
   "supported_platforms": [
@@ -12,7 +12,7 @@
     "display_name": "Cast Lens",
     "summary": "Pause in the web player to see which actors are on screen. Also adds dialogue search, clips, a volume boost and music identification to the player.",
     "description_markdown": "Cast Lens recognises the faces in a paused frame by comparing them with the cast photos Silo already has for the title. Recognition runs in your browser; no picture leaves your network.\n\nWhile you watch, four buttons in the top right corner of the player search the dialogue and jump to a line, record a clip to share, boost the volume, and name the song that is playing.\n\nIt works in the web player only. Open Silo through the **Cast Lens** entry in the sidebar, then play anything.",
-    "setup_markdown": "Open **Cast Lens** from the sidebar under Apps and bookmark the page it opens. Titles need cast photos, which come from your metadata provider.\n\nNaming songs is off until you turn it on in this plugin's settings, because it sends about ten seconds of the audio that is playing to [AudD](https://audd.io). AudD answers a small number of requests without an account; for regular use, paste an API token from audd.io.",
+    "setup_markdown": "Open **Cast Lens** from the sidebar under Apps and bookmark the page it opens. Titles need cast photos, which come from your metadata provider.\n\nEach feature has a switch in this plugin's settings. Naming songs is the one that starts off, because it sends about ten seconds of the audio that is playing to [AudD](https://audd.io). AudD answers a small number of requests without an account; for regular use, paste an API token from audd.io.",
     "homepage_url": "https://github.com/theskillwithin/silo-plugin-cast-lens",
     "source_url": "https://github.com/theskillwithin/silo-plugin-cast-lens",
     "support_url": "https://github.com/theskillwithin/silo-plugin-cast-lens/issues",
@@ -44,6 +44,44 @@
     { "id": "assets", "method": "GET", "path": "/assets/*", "access": "public", "static_asset": true }
   ],
   "global_config_schema": [
+    {
+      "key": "features",
+      "title": "Player features",
+      "description": "What Cast Lens adds to the web player. Switch off what you do not want; the change shows the next time the Cast Lens page is loaded.",
+      "json_schema": "{\"type\":\"object\",\"properties\":{\"actors\":{\"type\":\"boolean\"},\"dialogue\":{\"type\":\"boolean\"},\"clips\":{\"type\":\"boolean\"},\"boost\":{\"type\":\"boolean\"}},\"additionalProperties\":false}",
+      "admin_form": {
+        "fields": [
+          {
+            "key": "actors",
+            "label": "Name actors on pause",
+            "description": "Outlines the faces in a paused picture and lists who they are.",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": true
+          },
+          {
+            "key": "dialogue",
+            "label": "Dialogue search",
+            "description": "A button that searches the subtitles and jumps to a line.",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": true
+          },
+          {
+            "key": "clips",
+            "label": "Clips",
+            "description": "A button that records up to a minute of the title to a video file.",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": true
+          },
+          {
+            "key": "boost",
+            "label": "Volume boost",
+            "description": "A button that makes the sound louder than the player's own volume goes.",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": true
+          }
+        ]
+      }
+    },
     {
       "key": "music",
       "title": "Music identification",

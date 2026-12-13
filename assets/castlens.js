@@ -18,6 +18,8 @@
   const CONTROLS_PX = 110; // height of the player's seek bar and buttons along the bottom
   const TAG_PX = 40; // room a name takes beside its face
   const log = (...args) => console.debug("[cast-lens]", ...args);
+  // The administrator can switch the naming of actors off and keep the rest.
+  const NAMING = (window.__castLensFeatures || {}).actors !== false;
 
   // --- talking to the Silo API ---------------------------------------------
   // The app keeps its access token in memory, so the overlay learns the
@@ -210,8 +212,9 @@
     }
   }
 
+  // With naming off no title is ever taken up, so a pause finds nothing to do.
   setInterval(() => {
-    const itemId = currentWatchId();
+    const itemId = NAMING ? currentWatchId() : null;
     if (itemId === state.itemId) return;
     state.itemId = itemId;
     state.seriesId = null;

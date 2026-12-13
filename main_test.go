@@ -12,7 +12,7 @@ import (
 
 func handle(t *testing.T, method, path string) *pluginv1.HandleHTTPResponse {
 	t.Helper()
-	resp, err := routes{shell: shellPage(), music: newMusic()}.Handle(context.Background(), &pluginv1.HandleHTTPRequest{Method: method, Path: path})
+	resp, err := routes{shell: shellPage(), music: newMusic(), features: &features{}}.Handle(context.Background(), &pluginv1.HandleHTTPRequest{Method: method, Path: path})
 	if err != nil {
 		t.Fatalf("Handle(%s %s): %v", method, path, err)
 	}
