@@ -20,6 +20,9 @@ It also adds four buttons to the player, for while you watch:
 - **Volume boost**: 150%, 200% or 300% for quiet films.
 - **Music**: name the song that is playing.
 
+Each of these, and the naming of actors, has its own switch in the plugin's
+[settings](#settings), so you can keep only the ones you want.
+
 And for the computer you watch on, a small helper turns the
 [night light off during playback](#night-light).
 
@@ -58,10 +61,19 @@ are hosted. Vectors for cast photos are cached in the browser (IndexedDB).
 
 To update, upload a newer zip the same way. Settings are kept.
 
-The one setting is for naming songs, which is off until an administrator turns
-it on: open **Admin > Integrations > Plugins > Cast Lens**, switch on
-**Identify music** and press **Save config**. See [Music](#music) for what it
-sends and where.
+### Settings
+
+Every feature has a switch. Open **Admin > Integrations > Plugins > Cast
+Lens**, change the switches and press **Save config**. A change shows the
+next time the Cast Lens page is loaded.
+
+![The plugin's settings page with a switch for each feature, two of them off](docs/settings.png)
+
+- **Player features**: naming actors on pause, dialogue search, clips and the
+  volume boost. All four start on. A button that is switched off is not shown.
+- **Music identification**: naming songs starts off, and its button appears
+  once **Identify music** is switched on. See [Music](#music) for what it
+  sends and where.
 
 ## Use
 
@@ -124,7 +136,8 @@ seconds of the soundtrack and the plugin passes it to
 title, artist and album.
 
 This is the one feature that sends anything outside your network, so it is
-off until an administrator turns it on in the plugin's settings. Then, each
+off, and its button hidden, until an administrator turns it on in the
+plugin's [settings](#settings). Then, each
 time someone presses the button, that recording (sound only, about 100 kB)
 goes from your Silo server to `api.audd.io`. Nothing is sent otherwise. AudD
 answers a small number of requests without an account; for regular use, get
@@ -203,7 +216,7 @@ code embeds, and fetches the models.
 
 ```sh
 npm test                    # matching, geometry, subtitle search, the night light helper
-go test ./...               # the plugin's routes, manifest and music lookup
+go test ./...               # the plugin's routes, manifest, switches and music lookup
 node test/recognize.mjs <portraits-dir> <frames-dir>   # try it on your own stills
 ```
 
@@ -212,6 +225,7 @@ Layout:
 | Path | What it is |
 | --- | --- |
 | `main.go` | The plugin: serves the launcher page. |
+| `features.go` | The administrator's switches for each feature. |
 | `music.go` | Passes a recording to AudD and returns the song. |
 | `web/shell.html` | The launcher page that frames Silo and loads the scripts. |
 | `assets/castlens.js` | The overlay: pause handling, drawing, the detail panel. |

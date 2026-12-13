@@ -32,12 +32,14 @@ var version string
 
 type routes struct {
 	pluginv1.UnimplementedHttpRoutesServer
-	shell []byte
-	music *music
+	shell    []byte
+	music    *music
+	features *features
 }
 
 // shellPage stamps the plugin version into the asset URLs of the launcher
-// page, so browsers fetch the new scripts after an update.
+// page, so browsers fetch the new scripts after an update. The page's other
+// blank, which features are on, is filled in each time it is served.
 func shellPage() []byte {
 	v := version
 	if v == "" {
@@ -73,13 +75,14 @@ func (r routes) Handle(ctx context.Context, req *pluginv1.HandleHTTPRequest) (*p
 			Headers:    map[string]string{"Location": "app", "Cache-Control": "no-store"},
 		}, nil
 	case "/app":
+		enabled, _ := r.music.settings()
 		return &pluginv1.HandleHTTPResponse{
 			StatusCode: http.StatusOK,
 			Headers: map[string]string{
 				"Content-Type":  "text/html; charset=utf-8",
 				"Cache-Control": "no-cache",
 			},
-			Body: r.shell,
+			Body: bytes.Replace(r.shell, []byte("__FEATURES__"), r.features.script(enabled), 1),
 		}, nil
 	}
 	return text(http.StatusNotFound, "not found"), nil
@@ -94,8 +97,11 @@ func text(status int, body string) *pluginv1.HandleHTTPResponse {
 }
 
 func main() {
-	songs := newMusic()
+	songs, switches := newMusic(), &features{}
 	runtime.ServeManifestWithOptions(manifestJSON, version, runtime.CapabilityServers{
-		HttpRoutes: routes{shell: shellPage(), music: songs},
-	}, runtime.WithConfigure(songs.configure))
+		HttpRoutes: routes{shell: shellPage(), music: songs, features: switches},
+	}, runtime.WithConfigure(func(ctx context.Context, entries []*pluginv1.ConfigEntry) error {
+		switches.configure(entries)
+		return songs.configure(ctx, entries)
+	}))
 }

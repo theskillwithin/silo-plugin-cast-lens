@@ -5,11 +5,16 @@
 //   clip      record a stretch of the title to a video file
 //   boost     make the sound louder than the player's own volume goes
 //   music     name the song that is playing
+// The administrator chooses which of them appear.
 (async () => {
   "use strict";
   const lens = window.__castLens;
   if (!lens || !lens.request || window.__castLensExtras) return;
   window.__castLensExtras = true;
+
+  // A launcher page that says nothing has every button.
+  const on = { dialogue: true, clips: true, boost: true, music: true, ...window.__castLensFeatures };
+  if (!on.dialogue && !on.clips && !on.boost && !on.music) return;
 
   const PLUGIN = new URL("..", lens.base).href; // the plugin's own routes
   const MAX_CLIP_SECONDS = 60;
@@ -260,7 +265,8 @@
 
   // --- volume boost ----------------------------------------------------------
 
-  let boost = Number(localStorage.getItem(BOOST_KEY));
+  // With the button switched off, a boost left on earlier does not apply.
+  let boost = on.boost ? Number(localStorage.getItem(BOOST_KEY)) : 1;
   if (!BOOST_LEVELS.includes(boost)) boost = 1;
 
   async function applyBoost(announce) {
@@ -433,19 +439,23 @@
 
   function renderBar() {
     if (!bar) return;
-    const tools = [
-      button("tool", "Search the dialogue", () => openPanel("dialogue"), "dialogue"),
-      button("tool", "Make a clip", () => openPanel("clip"), "clip"),
-      button("tool", boost === 1 ? "Boost the volume" : `Volume boost ${Math.round(boost * 100)}%: press for the next level`, cycleBoost, "boost"),
-      button("tool", "Name the song that is playing", () => openPanel("music"), "music"),
-    ];
-    tools[0].classList.toggle("on", ui.panel === "dialogue");
-    tools[1].classList.toggle("on", ui.panel === "clip");
-    tools[3].classList.toggle("on", ui.panel === "music");
-    if (boost !== 1) {
-      tools[2].classList.add("on");
-      tools[2].append(el("span", null, `${Math.round(boost * 100)}%`));
+    const tools = [];
+    const panelTool = (name, label) => {
+      const tool = button("tool", label, () => openPanel(name), name);
+      tool.classList.toggle("on", ui.panel === name);
+      tools.push(tool);
+    };
+    if (on.dialogue) panelTool("dialogue", "Search the dialogue");
+    if (on.clips) panelTool("clip", "Make a clip");
+    if (on.boost) {
+      const tool = button("tool", boost === 1 ? "Boost the volume" : `Volume boost ${Math.round(boost * 100)}%: press for the next level`, cycleBoost, "boost");
+      if (boost !== 1) {
+        tool.classList.add("on");
+        tool.append(el("span", null, `${Math.round(boost * 100)}%`));
+      }
+      tools.push(tool);
     }
+    if (on.music) panelTool("music", "Name the song that is playing");
     bar.replaceChildren(...tools);
   }
 
